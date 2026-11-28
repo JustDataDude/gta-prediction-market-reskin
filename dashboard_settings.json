@@ -1,0 +1,27 @@
+{
+  "allocation": "0.2500",
+  "estimated_fee_rate": "0.07",
+  "min_price": "0.800",
+  "max_price": "0.990",
+  "entry_seconds": 360,
+  "price_cushion": "20",
+  "stop_loss": "0.30",
+  "auto": true,
+  "market_enabled": {
+    "KXNEAR15M-26NOV281545-45": false,
+    "KXBNB15M-26NOV281545-45": false
+  },
+  "preset_id": "mine-lil-risky",
+  "custom_presets": [
+    {
+      "id": "mine-lil-risky",
+      "name": "lil risky",
+      "min_price": "0.800",
+      "max_price": "0.990",
+      "entry_seconds": 360,
+      "price_cushion": "20",
+      "allocation": "0.2500",
+      "stop_loss": "0.30"
+    }
+  ]
+}

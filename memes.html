@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edger · Meme row</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Outfit:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root { --ink:#fff4ea; --muted:#c7bbd3; --hot:#ff2f86; --teal:#3dffe0; --amber:#ffb020; --line:#ffd9df2e; --panel:#1a1224ee; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; color:var(--ink); font-family:Outfit,sans-serif; background:#100814; background-image:radial-gradient(ellipse at 8% 0%,#ee399f22,transparent 42%),radial-gradient(ellipse at 90% 20%,#27dec214,transparent 36%); }
+  a { color:inherit; }
+  header { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; flex-wrap:wrap; padding:22px 28px 8px; }
+  .brand { font-family:"Bebas Neue",sans-serif; font-size:64px; letter-spacing:-1px; line-height:.8; color:#ffe5cb; text-shadow:3px 3px 0 #a64b83; text-decoration:none; }
+  .brand span { color:#ff80bd; }
+  .kicker { margin-top:10px; font-size:11px; letter-spacing:.16em; text-transform:uppercase; color:var(--muted); }
+  nav { display:flex; gap:8px; align-items:center; }
+  nav a, .board button { border:1px solid #ffbfa45c; background:#f6ad7a12; color:#ffe5cb; border-radius:999px; padding:8px 14px; letter-spacing:.12em; text-transform:uppercase; font-size:11px; font-weight:700; text-decoration:none; }
+  .board button { cursor:pointer; font:inherit; }
+  .board button.on { background:#ff2f86; color:#fff4ea; border-color:#ff2f86; }
+  main { padding:8px 28px 40px; }
+  .note { color:var(--muted); font-size:14px; max-width:720px; }
+  .status { min-height:22px; color:var(--amber); font-size:13px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:14px; margin-top:16px; }
+  .flyer { display:grid; grid-template-columns:74px 1fr; gap:12px; padding:12px; border:1px solid var(--line); border-radius:14px; background:var(--panel); text-decoration:none; min-height:118px; }
+  .flyer:hover { border-color:#ffb4d4; }
+  .poster { width:74px; height:74px; border-radius:10px; object-fit:cover; background:#2a1830; }
+  .mark { width:74px; height:74px; border-radius:10px; display:grid; place-items:center; background:#2a1830; font-family:"Bebas Neue",sans-serif; font-size:32px; color:#ffe5cb; }
+  .sym { font-family:"Bebas Neue",sans-serif; font-size:28px; letter-spacing:.5px; line-height:.9; }
+  .name { color:var(--muted); font-size:13px; margin-top:2px; }
+  .money { margin-top:6px; color:var(--teal); font-weight:700; }
+  .meta { margin-top:4px; color:var(--muted); font-size:11px; letter-spacing:.04em; }
+  .blurb { grid-column:1 / -1; margin:0; color:#ead9e4; font-size:12px; line-height:1.35; }
+  .flag { color:var(--amber); }
+  .empty { padding:28px 0; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <a class="brand" href="/">Edger<span>.</span></a>
+    <div class="kicker">Meme row · Pump.fun · watch only</div>
+  </div>
+  <nav>
+    <a href="/">The desk</a>
+    <div class="board" role="tablist">
+      <button type="button" id="tabnew" class="on" role="tab" aria-selected="true">Just dropped</button>
+      <button type="button" id="tabhot" role="tab" aria-selected="false">Moving now</button>
+    </div>
+  </nav>
+</header>
+<main>
+  <p class="note">New coins and coins people are trading, read from Pump.fun. This page does not buy, sell, or connect a wallet. Pictures and names come from whoever launched the coin.</p>
+  <p class="status" id="status" role="status">Reading Pump.fun…</p>
+  <div class="grid" id="grid"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let board='new';
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function money(v){
+  const n=Number(v);
+  if(!Number.isFinite(n)||n<=0) return 'No cap yet';
+  if(n>=1e9) return '$'+(n/1e9).toFixed(2)+'B';
+  if(n>=1e6) return '$'+(n/1e6).toFixed(2)+'M';
+  if(n>=1e3) return '$'+(n/1e3).toFixed(1)+'K';
+  return '$'+n.toFixed(0);
+}
+function age(ts){
+  const n=Number(ts);
+  if(!Number.isFinite(n)||n<=0) return '';
+  const ms=n>1e12?n:n*1000;
+  const mins=Math.max(0,Math.round((Date.now()-ms)/60000));
+  if(mins<1) return 'just now';
+  if(mins<60) return mins+'m ago';
+  const hours=Math.round(mins/60);
+  if(hours<48) return hours+'h ago';
+  return Math.round(hours/24)+'d ago';
+}
+function card(coin){
+  const img=coin.image?`<img class="poster" alt="" src="${esc(coin.image)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'mark',textContent:'${esc((coin.symbol||'?').replace(/[^A-Za-z0-9]/g,'').slice(0,1)||'?')}'}))">`:`<div class="mark">${esc((coin.symbol||'?').replace(/[^A-Za-z0-9]/g,'').slice(0,1)||'?')}</div>`;
+  const flags=[coin.complete?'Graduated':'On the curve', coin.live?'Live':''].filter(Boolean).join(' · ');
+  const who=coin.creator?` · ${esc(coin.creator)}`:'';
+  return `<a class="flyer" href="https://pump.fun/coin/${encodeURIComponent(coin.mint)}" target="_blank" rel="noopener noreferrer">
+    ${img}
+    <div>
+      <div class="sym">${esc(coin.symbol)}</div>
+      <div class="name">${esc(coin.name)}</div>
+      <div class="money">${money(coin.usd)}</div>
+      <div class="meta">${age(coin.created)}${who}<div class="flag">${esc(flags)}</div></div>
+    </div>
+    ${coin.description?`<p class="blurb">${esc(coin.description)}</p>`:''}
+  </a>`;
+}
+async function load(){
+  try{
+    const r=await fetch('/api/memes?board='+board);
+    const data=await r.json();
+    if(!r.ok) throw Error(data.error||'Pump.fun did not answer');
+    const coins=data.coins||[];
+    $('grid').innerHTML=coins.length?coins.map(card).join(''):'<div class="empty">Nothing on this row right now.</div>';
+    $('status').textContent=data.error||`${coins.length} coins · ${board==='new'?'newest first':'last trade first'}`;
+  }catch(e){
+    $('status').textContent=e.message;
+  }
+}
+function pick(next){
+  board=next;
+  $('tabnew').classList.toggle('on',next==='new');
+  $('tabhot').classList.toggle('on',next==='hot');
+  $('tabnew').setAttribute('aria-selected',String(next==='new'));
+  $('tabhot').setAttribute('aria-selected',String(next==='hot'));
+  $('status').textContent='Reading Pump.fun…';
+  load();
+}
+$('tabnew').onclick=()=>pick('new');
+$('tabhot').onclick=()=>pick('hot');
+load();
+setInterval(load,12000);
+</script>
+</body>
+</html>

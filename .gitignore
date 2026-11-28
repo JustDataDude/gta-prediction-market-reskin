@@ -1,0 +1,24 @@
+# Credentials. Never publish these.
+secrets/
+*.pem
+*.key
+*.p12
+.env
+.env.*
+
+# Local runtime data
+__pycache__/
+*.pyc
+*.log
+*.tmp
+bot.lock
+paper.sqlite3
+paper.sqlite3-*
+
+# Too large for a normal git host (over 100 MB).
+assets/cities/page-day-4k.mp4
+
+assets/fx-qa-profile/
+assets/preview-profile/
+assets/preview-profile-mobile/
+assets/preview-profile-narrow/
