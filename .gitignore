@@ -18,6 +18,8 @@ paper.sqlite3-*
 # Too large for a normal git host (over 100 MB).
 assets/cities/page-day-4k.mp4
 
+# Browser profiles from local checks. They can hold cookies and tokens.
+assets/studio-qa-profile/
 assets/fx-qa-profile/
 assets/preview-profile/
 assets/preview-profile-mobile/
