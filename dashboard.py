@@ -1,8 +1,8 @@
 """Local Windows dashboard. Public live data; simulated orders only."""
-import json, secrets, threading, time, webbrowser, os, csv, io, urllib.error, urllib.parse, urllib.request
+import json, re, secrets, threading, time, webbrowser, os, csv, io, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import bot
 
@@ -18,6 +18,8 @@ RESET={'go':False}
 BANKROLL='25.00'
 PUMP_CACHE={}
 VOLUME_CACHE={}
+FEED={'listed':[]}
+DEPTH={}
 CANDLE_SPANS={'1m':(60,120),'5m':(300,96),'15m':(900,96),'1h':(3600,168),'4h':(3600,300),'1d':(86400,180)}
 DEFAULTS={'allocation':'0.20','estimated_fee_rate':'0.07','min_price':'0.80','max_price':'0.99','entry_seconds':300,'price_cushion':'100','stop_loss':'0.30','auto':False,'market_enabled':{}}
 SETTINGS=ROOT/'dashboard_settings.json'
@@ -95,6 +97,102 @@ def refresh_volumes():
     with ThreadPoolExecutor(max_workers=len(stale)) as pool:
         list(pool.map(minute_volumes, stale))
 
+BOARD={'rows':[], 'done':False}
+
+def _fifteen_catalog():
+    """15-minute series that are not already the coin cards, and not test books."""
+    try:
+        data=bot.get(bot.API+'/series?limit=5000', ttl=300)
+    except Exception:
+        return {}
+    catalog={}
+    for item in data.get('series') or []:
+        if item.get('frequency')!='fifteen_min':
+            continue
+        ticker=str(item.get('ticker') or '')
+        if not ticker or 'TEST' in ticker or ticker in bot.BY_SERIES:
+            continue
+        catalog[ticker]=item.get('category') or 'Other'
+    return catalog
+
+def _market_row(market, cats):
+    ticker=str(market.get('ticker') or '')
+    series=ticker.split('-', 1)[0]
+    if series not in cats or market.get('mve_collection_ticker'):
+        return None
+    if market.get('status') not in ('active', 'initialized', 'open'):
+        return None
+    try:
+        close=bot.stamp(market.get('close_time'))
+    except Exception:
+        return None
+    now=bot.utc()
+    # This round and the next one. Anything later is a different market.
+    if not now<close<=now+timedelta(minutes=32):
+        return None
+    try:
+        yes=float(market.get('yes_ask_dollars') or 0)
+    except (TypeError, ValueError):
+        yes=0
+    if yes and not 0<yes<1:
+        return None
+    return {
+        'ticker':ticker,
+        'title':str(market.get('title') or '')[:110],
+        'subtitle':str(market.get('yes_sub_title') or '')[:60],
+        'category':cats.get(series) or 'Other',
+        'status':market.get('status') or 'active',
+        'close_time':market.get('close_time'),
+        'open_time':market.get('open_time'),
+        'yes_ask_dollars':market.get('yes_ask_dollars'),
+        'no_ask_dollars':market.get('no_ask_dollars'),
+        'yes_bid_dollars':market.get('yes_bid_dollars'),
+        'no_bid_dollars':market.get('no_bid_dollars'),
+        'volume_fp':market.get('volume_fp'),
+        'series':series,
+        'kind':'other',
+    }
+
+def _crawl_others():
+    """Other 15-minute markets closing this round or the next one."""
+    while True:
+        cats=_fifteen_catalog()
+        if not cats:
+            time.sleep(8)
+            continue
+        picks=[]
+        seen=set()
+        for series in cats:
+            url=bot.API+'/markets?series_ticker='+urllib.parse.quote(series)+'&status=open&limit=20'
+            data=None
+            while data is None:
+                try:
+                    data=bot.get(url, ttl=0)
+                except Exception as exc:
+                    if '429' in str(exc) or 'Too Many Requests' in str(exc):
+                        time.sleep(12)
+                        continue
+                    break
+            time.sleep(0.25)
+            if not data:
+                continue
+            for market in data.get('markets') or []:
+                row=_market_row(market, cats)
+                if not row or row['ticker'] in seen:
+                    continue
+                seen.add(row['ticker'])
+                picks.append(row)
+        picks.sort(key=lambda row: (row.get('close_time') or '', row.get('category') or '', row.get('title') or ''))
+        BOARD['rows']=picks
+        BOARD['done']=True
+        time.sleep(20)
+
+def other_board():
+    if getattr(other_board, 'on', False):
+        return
+    other_board.on=True
+    threading.Thread(target=_crawl_others, name='other-markets', daemon=True).start()
+
 def save():
     tmp=SETTINGS.with_suffix('.tmp');tmp.write_text(json.dumps(CFG,indent=2));tmp.replace(SETTINGS)
 
@@ -113,6 +211,22 @@ def config(body):
 
 def named_presets():
     return [p for p in (CFG.get('custom_presets') or []) if isinstance(p, dict) and p.get('id') and p.get('name')]
+
+RULE_KEYS=('min_price','max_price','entry_seconds','price_cushion','allocation','stop_loss')
+EXTRA_KEYS=('big_ceiling','big_min_price','big_seconds','stake_ceiling','min_line_percent','momentum','momentum_ceiling','momentum_min_price','momentum_max_price','over_only','allow_double','kalman','kelly_fraction','minimum_edge','under_min_price','under_max_price','swing','swing_seconds','swing_min_move','swing_ceiling','swing_min_price','swing_max_price','pop','pop_min_price','pop_max_price','pop_min_move','pop_late_move','pop_ceiling','pop_gain','pop_slots','kalman_q','kalman_r','kalman_mu0','kalman_p0','vol_lookback','vol_floor','warmup_returns','note')
+
+def use_preset(preset):
+    """Copy a rule onto the live settings, including the parts that are not on the form."""
+    for key in RULE_KEYS:
+        if key in preset:
+            CFG[key]=preset[key]
+    for key in EXTRA_KEYS:
+        if key in preset:
+            CFG[key]=preset[key]
+        else:
+            CFG.pop(key, None)
+    CFG['preset_id']=preset['id']
+    save()
 
 def slug_name(name):
     cleaned=''.join(ch.lower() if ch.isalnum() else '-' for ch in name).strip('-')
@@ -152,9 +266,11 @@ def remember_named(name, preset_id=None, create=False):
 def _stop_candidates(db, markets):
     """Open tickets that have not already sold half, with the bid from the market we just read."""
     by={m['ticker']:m for m in markets}
-    rows=db.execute('SELECT ticker,side,contracts,cost FROM trades WHERE closed IS NULL AND halved=0').fetchall()
+    rows=db.execute('SELECT ticker,side,contracts,cost,preset,play FROM trades WHERE closed IS NULL AND halved=0').fetchall()
     found=[]
-    for ticker,side,n,cost in rows:
+    for ticker,side,n,cost,preset,play in rows:
+        if preset=='mine-kalman' or play=='pop':
+            continue
         market=by.get(ticker)
         if not market or market.get('status')!='active':continue
         bid=market.get(side+'_bid_dollars')
@@ -169,24 +285,54 @@ def rows(db):
     names=['ticker','side','contracts','price','fee','cost','opened','closed','payout','preset','review','banked','halved','doubled']
     return [dict(zip(names,r)) for r in db.execute('SELECT ticker,side,contracts,price,fee,cost,opened,closed,payout,preset,review,banked,halved,doubled FROM trades ORDER BY opened DESC').fetchall()]
 
+def coin_nets(history):
+    """Settled profit by coin. Stays on the card after the round ends."""
+    nets={}
+    for trade in history:
+        if not trade.get('closed'):
+            continue
+        try:
+            pnl=bot.D(trade['payout'])-bot.D(trade['cost'])
+        except (TypeError, ValueError, ArithmeticError):
+            continue
+        symbol=(bot.asset_of(trade.get('ticker') or '') or {}).get('symbol')
+        if not symbol:
+            continue
+        nets[symbol]=nets.get(symbol, bot.D(0))+pnl
+    return {symbol: float(total.quantize(bot.D('0.01'))) for symbol, total in nets.items()}
+
 def hydrate(db):
     history=rows(db)
     free=bot.cash(db)
     reserved=sum((bot.D(t['cost']) for t in history if not t['closed']),bot.D(0))
     pnl=sum((bot.D(t['payout'])-bot.D(t['cost']) for t in history if t['closed']),bot.D(0))
     closed=[t for t in history if t['closed']]
+    win_pnl=bot.D(0)
+    loss_pnl=bot.D(0)
+    wins=0
+    for trade in closed:
+        try:
+            net=bot.D(trade['payout'])-bot.D(trade['cost'])
+        except (TypeError, ValueError, ArithmeticError):
+            continue
+        if net>0:
+            wins+=1
+            win_pnl+=net
+        else:
+            loss_pnl+=net
     return {'cash':str(free),'reserved':str(reserved),'equity_cost_basis':str(free+reserved),'realized':str(pnl),
-            'wins':sum(bot.D(t['payout'])>bot.D(t['cost']) for t in closed),'settled':len(closed),'trades':history}
+            'wins':wins,'win_pnl':str(win_pnl),'loss_pnl':str(loss_pnl),'settled':len(closed),'trades':history,'coin_nets':coin_nets(history)}
 
 def execute(db,cmd,markets,prices,cfg):
     ticker=cmd['ticker'];m=next((m for m in markets if m['ticker']==ticker),None)
     if cmd['action']=='sell':
-        trade=db.execute('SELECT side,contracts,cost,fee,banked FROM trades WHERE ticker=? AND closed IS NULL',(ticker,)).fetchone()
+        trade=db.execute('SELECT side,contracts,cost,fee,banked,market FROM trades WHERE ticker=? AND closed IS NULL',(ticker,)).fetchone()
         if not trade:raise ValueError('Position is already closed')
-        fresh=bot.get(bot.API+'/markets/'+ticker)['market']
+        side,n,cost,paid,banked,stored=trade
+        lookup=bot.market_of(ticker, stored)
+        fresh=bot.get(bot.API+'/markets/'+lookup)['market']
         if fresh.get('status')!='active' or bot.stamp(fresh['close_time'])<=bot.utc():raise ValueError('Market closed; waiting for settlement')
-        side,n,cost,paid,banked=trade
-        book=bot.get(bot.API+'/markets/'+ticker+'/orderbook')
+        book=bot.get(bot.API+'/markets/'+lookup+'/orderbook')
         sell_n=bot.half_contracts(n) if cmd.get('half') and int(n)>=2 else int(n)
         sold=bot.sell_fill(book, side, sell_n, cfg['estimated_fee_rate'])
         if not sold:raise ValueError('The book cannot take the sell')
@@ -197,16 +343,25 @@ def execute(db,cmd,markets,prices,cfg):
                 remain_n,remain_cost,remain_fee,locked=bot.half_cut(cost, paid, n, sell_n, proceeds)
                 db.execute('UPDATE trades SET contracts=?,cost=?,fee=?,banked=?,halved=1 WHERE ticker=?',(remain_n,str(remain_cost),str(remain_fee),str(bot.D(banked or 0)+locked),ticker))
                 db.execute('UPDATE wallet SET cash=? WHERE id=1',(str(bot.cash(db)+proceeds),))
+                if cmd.get('why')=='gain':
+                    return f'Sold half of the swing on {name}. ${proceeds} back, {remain_n} contracts stay for the print.'
                 return f'Sold half of {name}. ${proceeds} back, {remain_n} contracts stay.'
             stored=proceeds+bot.D(banked or 0)
             db.execute('UPDATE trades SET closed=?,payout=? WHERE ticker=?',(bot.utc().isoformat(),str(stored),ticker))
             db.execute('UPDATE wallet SET cash=? WHERE id=1',(str(bot.cash(db)+proceeds),))
         if cmd.get('half'):
             return f'Sold {name}. ${proceeds} back. One contract has no half to keep.'
+        if cmd.get('why')=='gain':
+            return f'Sold the swing on {name}. ${proceeds} back.'
+        if cmd.get('why')=='stop':
+            return f'Sold the swing on {name} after it crossed back. ${proceeds} back.'
+        if cmd.get('why')=='flat':
+            return f'Sold the swing on {name} as the last 5 minutes started. ${proceeds} back.'
         return 'Position sold. Estimated proceeds $'+str(proceeds)
     if not m and not cmd.get('known'):raise ValueError('Market no longer available')
-    if not cmd.get('double') and bot.busy(db,ticker):raise ValueError('This coin already has an open position')
-    if not cmd.get('double') and db.execute('SELECT 1 FROM trades WHERE ticker=?',(ticker,)).fetchone():raise ValueError('Already traded this round')
+    if cmd.get('automatic') and not cmd.get('double') and bot.busy(db,ticker):raise ValueError('This coin already has an open position')
+    if cmd.get('automatic') and not cmd.get('double') and bot.traded_market(db,ticker):raise ValueError('Already traded this round')
+    row_id=ticker if cmd.get('automatic') or cmd.get('double') else bot.trade_id(db, ticker)
     fresh=cmd.get('known') or bot.get(bot.API+'/markets/'+ticker)['market']
     if fresh.get('status')!='active' or bot.stamp(fresh['close_time'])<=bot.utc():raise ValueError('Market closed')
     side=cmd['side']
@@ -220,7 +375,7 @@ def execute(db,cmd,markets,prices,cfg):
         live=bot.book_mid(meta['symbol'], 0.25) if meta else None
         if live is None:raise ValueError('The live price did not answer')
         spot=live
-        if bot.signal(fresh,spot,bot.utc(),cfg,anchor=anchor,coin_move=cmd.get('coin_move'),btc_move=cmd.get('btc_move'))!=side:raise ValueError('Entry signal changed')
+        if not cmd.get('pop') and str(cfg.get('kalman') or '0')!='1' and bot.signal(fresh,spot,bot.utc(),cfg,anchor=anchor,coin_move=cmd.get('coin_move'),btc_move=cmd.get('btc_move'))!=side:raise ValueError('Entry signal changed')
     book=None
     if 'pulled' in cmd:
         pulled=cmd['pulled'] or {}
@@ -234,18 +389,24 @@ def execute(db,cmd,markets,prices,cfg):
     if not quote:raise ValueError('No executable ask on the book')
     price,depth=quote
     if not 0 < price < 1:raise ValueError('Ask is not a tradable price')
-    if cmd.get('automatic'):
+    walk_limit=None
+    if cmd.get('pop'):
+        low=bot.D(cfg.get('pop_min_price') or '0.30')
+        high=bot.D(cfg.get('pop_max_price') or '0.70')
+        if not low <= price <= high:raise ValueError('The swing ask left '+str(int(low*100))+'¢ to '+str(int(high*100))+'¢')
+        walk_limit=high
+    elif cmd.get('automatic'):
         # Favorites print at 99.2¢–99.9¢. A hard 99¢ cap was skipping almost every armed coin.
         if price < bot.D(cfg['min_price']):raise ValueError('Ask is below your minimum odds')
     else:
-        limit=bot.D(cmd.get('limit', cfg['max_price']))
-        if price>limit:raise ValueError('Ask exceeds your limit')
+        walk_limit=bot.D(cmd.get('limit', cfg['max_price']))
+        if price>walk_limit:raise ValueError('Ask exceeds your limit')
     if bot.stamp(fresh['close_time'])<=bot.utc():raise ValueError('Round expired')
     available=bot.cash(db)
     one=price+bot.fee(1, price, cfg['estimated_fee_rate'])
     if cmd.get('automatic'):
         # Stake is already capped for the whole round. The percent is only a fallback.
-        stake=bot.D(cmd.get('stake') or bot.fair_stake(available, cfg['allocation'], 1))
+        stake=bot.D(cmd.get('stake') or bot.fair_stake(available, cfg['allocation'], 1, cfg.get('stake_ceiling') or '50'))
         spend=min(stake, available)
         if not cmd.get('fair') and spend < one <= available:
             spend=one
@@ -256,7 +417,7 @@ def execute(db,cmd,markets,prices,cfg):
             spend=one
     if spend < one:raise ValueError('Not enough cash left for one contract')
     if book:
-        filled=bot.buy_fill(book, side, spend, cfg['estimated_fee_rate'], None if cmd.get('automatic') else limit)
+        filled=bot.buy_fill(book, side, spend, cfg['estimated_fee_rate'], walk_limit)
         if not filled:raise ValueError('Not enough cash left for one contract')
         price,n=filled
     else:
@@ -265,7 +426,7 @@ def execute(db,cmd,markets,prices,cfg):
     if cmd.get('double'):
         if not bot.add_on(db, ticker, side, n, price, cfg):raise ValueError('This ticket was already doubled')
         return 'Doubled '+ticker+' '+('Over' if side=='yes' else 'Under')+' · +'+str(n)+' at $'+str(price)
-    if not bot.enter(db, ticker, side, n, price, cfg, budget=spend):raise ValueError('Entry rejected')
+    if not bot.enter(db, row_id, side, n, price, cfg, budget=spend, play='pop' if cmd.get('pop') else '', market=ticker):raise ValueError('Entry rejected')
     return 'Bought '+ticker+' '+('Over' if side=='yes' else 'Under')+' · '+str(n)+' at $'+str(price)
 
 def fill_now(cmd, cfg):
@@ -280,6 +441,280 @@ def fill_now(cmd, cfg):
             return execute(db, cmd, [], {}, cfg)
     finally:
         db.close()
+
+_SWUNG = {'round': None}
+
+def kalman_buys(db, listed, history, cfg, bankroll):
+    """Fair chance from the Kalman drift, sized with quarter-Kelly. One book read prices both sides.
+    A separate $40 ticket can catch one fast swing before the ask gets expensive."""
+    notes=[]
+    waiting=False
+    candidates=[]
+    swings=[]
+    now=bot.utc()
+    try:
+        fair_window = int(cfg.get('entry_seconds') or 300)
+        swing_window = int(cfg.get('swing_seconds') or 600)
+    except (TypeError, ValueError):
+        fair_window, swing_window = 300, 600
+    for raw in listed:
+        if raw.get('status')!='active' or not cfg['market_enabled'].get(raw['ticker'], True):
+            continue
+        if bot.busy(db, raw['ticker']) or bot.traded_market(db, raw['ticker']):
+            continue
+        meta=bot.asset_of(raw['ticker'])
+        if not meta:
+            continue
+        try:
+            close, opened=bot.stamp(raw['close_time']), bot.stamp(raw['open_time'])
+            left=(close-now).total_seconds()
+        except Exception:
+            continue
+        if not 890 <= (close-opened).total_seconds() <= 910 or now < opened or left <= 0 or left > max(fair_window, swing_window):
+            continue
+        strike=raw.get('floor_strike')
+        if strike in (None, ''):
+            continue
+        spot=bot.book_mid(meta['symbol'], 0.35)
+        if spot is None:
+            notes.append('Auto skipped '+raw['ticker']+': The live price did not answer')
+            continue
+        if not bot.far_enough(spot, strike, cfg.get('min_line_percent') or 0):
+            notes.append('Auto skipped '+raw['ticker']+': Too close to the line')
+            continue
+        if str(cfg.get('swing') or '1') != '0' and left <= swing_window:
+            side, _move=bot.swing_side(history.get(meta['symbol']) or [], spot, strike, 30, cfg.get('swing_min_move') or '0.004')
+            if side:
+                swings.append((abs(_move), raw, side))
+        if left <= fair_window:
+            if len(bot.second_returns(history.get(meta['symbol']) or [])) < int(cfg.get('warmup_returns') or 20):
+                waiting=True
+            else:
+                candidates.append((raw, meta['symbol'], spot, strike, left))
+    if not candidates and not swings:
+        if waiting:
+            notes.append('Kalman is waiting for one-second prices')
+        elif fair_window < swing_window:
+            notes.append('Kalman is watching for a swing. The fair chance buys in the last 5 minutes')
+        else:
+            notes.append('Kalman is flat until the last 5 minutes')
+        return notes
+    spendable=bot.D(bankroll)
+    open_rows=db.execute('SELECT side,cost FROM trades WHERE closed IS NULL').fetchall()
+    held={'yes':sum((bot.D(cost) for side, cost in open_rows if side=='yes'), bot.D(0)), 'no':sum((bot.D(cost) for side, cost in open_rows if side=='no'), bot.D(0))}
+    side_cap=bot.same_side_cap(bankroll, held['yes'], held['no'])
+    equity=spendable+held['yes']+held['no']
+    budget=(equity*bot.D(cfg.get('allocation') or '0.25')).quantize(bot.D('0.01'), rounding=bot.ROUND_FLOOR)
+    left_budget=budget-(held['yes']+held['no'])
+    if left_budget < bot.D('1'):
+        notes.append('Kalman is holding. This round already has its quarter of the bankroll')
+        return notes
+    if swings:
+        close_key=swings[0][1].get('close_time')
+        if _SWUNG['round'] != close_key:
+            _SWUNG['round']=close_key
+            _SWUNG['took']=False
+        if not _SWUNG.get('took'):
+            over_low=bot.D(cfg.get('swing_min_price') or '0.40')
+            over_high=bot.D(cfg.get('swing_max_price') or '0.75')
+            under_low=bot.D(cfg.get('under_min_price') or '0.50')
+            under_high=bot.D(cfg.get('under_max_price') or '0.80')
+            ceiling=bot.D(cfg.get('swing_ceiling') or '40')
+            for _move, raw, side in sorted(swings, reverse=True):
+                book=pull_book(raw['ticker'], side)
+                quote=(book or {}).get('quote')
+                if (book or {}).get('error') or not quote:
+                    notes.append('Auto skipped '+raw['ticker']+': '+((book or {}).get('error') or 'No executable ask on the book'))
+                    continue
+                ask=quote[0]
+                low, high=(under_low, under_high) if side=='no' else (over_low, over_high)
+                if not low <= ask <= high:
+                    notes.append('Auto skipped '+raw['ticker']+': The swing ask is outside '+('50¢ to 80¢' if side=='no' else '40¢ to 75¢'))
+                    continue
+                if bot.spread_wide((book or {}).get('book'), side):
+                    notes.append('Auto skipped '+raw['ticker']+': The book is too wide for a swing')
+                    continue
+                room=min(side_cap-held[side], left_budget, spendable, ceiling)
+                if room < bot.D('1'):
+                    continue
+                held[side]+=room
+                spendable-=room
+                left_budget-=room
+                try:
+                    with WALLET:
+                        note=execute(db, {'action':'buy','ticker':raw['ticker'],'side':side,'automatic':True,'stake':str(room),'fair':True,'known':raw,'pulled':book}, [], {}, cfg)
+                    notes.append(note)
+                    _SWUNG['took']=True
+                except Exception as exc:
+                    notes.append('Auto skipped '+raw['ticker']+': '+str(exc))
+                break
+    if not candidates:
+        return notes
+    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        jobs={pool.submit(pull_book, raw['ticker'], 'yes'): (raw, symbol, spot, strike, left) for raw, symbol, spot, strike, left in candidates}
+        pulled=[(job.result(), *jobs[job]) for job in jobs]
+    ranked=[]
+    for book, raw, symbol, spot, strike, left in pulled:
+        payload=(book or {}).get('book')
+        if (book or {}).get('error') or not payload:
+            notes.append('Auto skipped '+raw['ticker']+': '+((book or {}).get('error') or 'No executable ask on the book'))
+            continue
+        offer, reason=bot.kalman_offer(history.get(symbol) or [], spot, strike, left, payload, spendable, cfg['estimated_fee_rate'], cfg)
+        if not offer:
+            notes.append('Auto skipped '+raw['ticker']+': '+reason)
+            continue
+        ranked.append((offer['edge'], book, raw, offer))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    for edge, book, raw, offer in ranked:
+        room=min(side_cap-held[offer['side']], left_budget, spendable)
+        stake=min(offer['stake'], room)
+        if stake < bot.D('1'):
+            notes.append('Auto skipped '+raw['ticker']+': The Kelly size is below a dollar')
+            continue
+        held[offer['side']]+=stake
+        spendable-=stake
+        left_budget-=stake
+        try:
+            with WALLET:
+                note=execute(db, {'action':'buy','ticker':raw['ticker'],'side':offer['side'],'automatic':True,'stake':str(stake),'fair':True,'known':raw,'pulled':book}, [], {}, cfg)
+            notes.append(note)
+        except Exception as exc:
+            notes.append('Auto skipped '+raw['ticker']+': '+str(exc))
+        if left_budget < bot.D('1'):
+            break
+    return notes
+
+def pop_buys(db, listed, history, cfg, bankroll):
+    """First part of the round: buy a fast move that is already through the line, while the ask still has room."""
+    notes=[]
+    if str(cfg.get('pop') or '0')!='1':
+        return notes
+    try:
+        late=int(cfg.get('entry_seconds') or 300)
+        slots=int(cfg.get('pop_slots') or 2)
+    except (TypeError, ValueError):
+        return notes
+    if slots<1:
+        return notes
+    open_pops=db.execute("SELECT COUNT(*) FROM trades WHERE closed IS NULL AND play='pop'").fetchone()[0]
+    room_slots=slots-int(open_pops or 0)
+    if room_slots<1:
+        return notes
+    now=bot.utc()
+    found=[]
+    for raw in listed:
+        if raw.get('status')!='active' or not cfg['market_enabled'].get(raw['ticker'], True):
+            continue
+        if bot.busy(db, raw['ticker']) or bot.traded_market(db, raw['ticker']):
+            continue
+        meta=bot.asset_of(raw['ticker'])
+        if not meta:
+            continue
+        try:
+            close, opened=bot.stamp(raw['close_time']), bot.stamp(raw['open_time'])
+            left=(close-now).total_seconds()
+        except Exception:
+            continue
+        if not 890 <= (close-opened).total_seconds() <= 910 or now < opened or not 60 < left <= 900:
+            continue
+        strike=raw.get('floor_strike')
+        if strike in (None, ''):
+            continue
+        spot=bot.book_mid(meta['symbol'], 0.35)
+        if spot is None:
+            continue
+        late_window=left<=late
+        if not late_window and not bot.far_enough(spot, strike, cfg.get('min_line_percent') or 0):
+            continue
+        move_min=(cfg.get('pop_late_move') or '0.0008') if late_window else (cfg.get('pop_min_move') or '0.004')
+        side, move=bot.swing_side(history.get(meta['symbol']) or [], spot, strike, 30, move_min)
+        if not side:
+            continue
+        if str(cfg.get('over_only') or '0')=='1' and side!='yes':
+            continue
+        found.append((abs(move), raw, side))
+    if not found:
+        return notes
+    found.sort(reverse=True)
+    take=found[:room_slots*3]
+    with ThreadPoolExecutor(max_workers=len(take)) as pool:
+        jobs={pool.submit(pull_book, raw['ticker'], side): (move, raw, side) for move, raw, side in take}
+        pulled=[(*jobs[job], job.result()) for job in jobs]
+    open_rows=db.execute('SELECT side,cost FROM trades WHERE closed IS NULL').fetchall()
+    held={'yes':sum((bot.D(cost) for side, cost in open_rows if side=='yes'), bot.D(0)), 'no':sum((bot.D(cost) for side, cost in open_rows if side=='no'), bot.D(0))}
+    side_cap=bot.same_side_cap(bankroll, held['yes'], held['no'])
+    spendable=bot.D(bankroll)
+    ceiling=bot.D(cfg.get('pop_ceiling') or '125')
+    low=bot.D(cfg.get('pop_min_price') or '0.30')
+    high=bot.D(cfg.get('pop_max_price') or '0.70')
+    bought=0
+    for move, raw, side, book in sorted(pulled, key=lambda item: item[0], reverse=True):
+        if bought>=room_slots:
+            break
+        quote=(book or {}).get('quote')
+        if (book or {}).get('error') or not quote:
+            notes.append('Auto skipped '+raw['ticker']+': '+((book or {}).get('error') or 'No executable ask on the book'))
+            continue
+        ask=quote[0]
+        if not low <= ask <= high:
+            notes.append('Auto skipped '+raw['ticker']+': The swing ask is outside '+str(int(low*100))+'¢ to '+str(int(high*100))+'¢')
+            continue
+        if bot.spread_wide((book or {}).get('book'), side):
+            notes.append('Auto skipped '+raw['ticker']+': The book is too wide for a swing')
+            continue
+        stake=min(bot.fair_stake(bankroll, cfg['allocation'], slots, ceiling), side_cap-held[side], spendable)
+        if stake < bot.D('1'):
+            notes.append('Auto skipped '+raw['ticker']+': '+('Over' if side=='yes' else 'Under')+' already holds half the bankroll')
+            continue
+        try:
+            with WALLET:
+                note=execute(db, {'action':'buy','ticker':raw['ticker'],'side':side,'automatic':True,'pop':True,'stake':str(stake),'fair':True,'known':raw,'pulled':book}, [], {}, cfg)
+            notes.append(note)
+            if str(note).startswith('Bought '):
+                held[side]+=stake
+                spendable-=stake
+                bought+=1
+        except Exception as exc:
+            notes.append('Auto skipped '+raw['ticker']+': '+str(exc))
+    return notes
+
+def pop_exits(db, markets, cfg):
+    """Bank an early swing when the bid is up, and sell whatever is left once the late window starts."""
+    notes=[]
+    try:
+        flatten=int(cfg.get('entry_seconds') or 300)
+    except (TypeError, ValueError):
+        flatten=300
+    by={m['ticker']:m for m in markets}
+    rows=db.execute("SELECT ticker,side,contracts,cost,price,opened,halved FROM trades WHERE closed IS NULL AND play='pop'").fetchall()
+    for ticker, side, n, cost, price, opened, halved in rows:
+        market=by.get(ticker)
+        if not market or market.get('status')!='active':
+            continue
+        bid=market.get(side+'_bid_dollars')
+        if bid in (None, ''):
+            opp=market.get(('no' if side=='yes' else 'yes')+'_ask_dollars')
+            if opp in (None, ''):
+                continue
+            bid=bot.D(1)-bot.D(opp)
+        try:
+            left=(bot.stamp(market['close_time'])-bot.utc()).total_seconds()
+            age=(bot.utc()-bot.stamp(opened)).total_seconds()
+        except Exception:
+            continue
+        wrong=bot.against_line(side, market.get('spot'), market.get('floor_strike'))
+        down=bot.underwater(n, bid, cost, cfg['estimated_fee_rate'], cfg.get('stop_loss') or '0.30')
+        late_entry=(left+age)<=flatten
+        why=bot.pop_exit(price, bid, left, age, cfg.get('pop_gain') or '0.25', flatten, wrong_side=wrong, underwater=down, late_entry=late_entry, halved=bool(int(halved or 0)))
+        if not why:
+            continue
+        try:
+            with WALLET:
+                note=execute(db, {'action':'sell','ticker':ticker,'why':why,'half':why=='gain'}, markets, {}, cfg)
+            notes.append(note)
+        except Exception as exc:
+            notes.append('Swing sell skipped '+ticker+': '+str(exc))
+    return notes
 
 def pull_book(ticker, side):
     """Read the Kalshi book at the moment of the buy. A cached ask is already behind the live coin."""
@@ -334,11 +769,200 @@ def pump_board(board):
     PUMP_CACHE[board]=(time.monotonic(), payload)
     return payload
 
+def price_span(history, symbol):
+    vals=[]
+    for point in (history or {}).get(symbol) or []:
+        try:vals.append(float(point['price']))
+        except (TypeError, ValueError, KeyError):continue
+    if len(vals)<8:return None
+    return max(vals)-min(vals)
+
+def board(listed, prices, history):
+    """Coin cards from the latest Kalshi list plus the prices already in memory."""
+    anchor=prices.get('BTC')
+    btc_move=price_span(history, 'BTC')
+    markets=[]
+    with LOCK:
+        depths=dict(DEPTH)
+    for raw in listed or []:
+        row=bot.view(raw)
+        depth=depths.get(row.get('ticker')) or {}
+        if 'over' in depth and 'under' in depth:
+            row['over_contracts']=depth['over']
+            row['under_contracts']=depth['under']
+        spot=prices.get(row.get('symbol'))
+        reference=row.get('floor_strike') if row.get('floor_strike') not in (None,'') else (spot if spot is not None else None)
+        coin_move=price_span(history, row.get('symbol'))
+        gap=bot.required_gap(CFG, reference, anchor, coin_move, btc_move, row.get('symbol')) if reference is not None else None
+        row['coin_move']=coin_move
+        row['btc_move']=btc_move
+        row['spot']=str(spot) if spot is not None else None
+        row['cushion']=str(gap) if gap is not None else None
+        try:
+            left=(bot.stamp(row['close_time'])-bot.utc()).total_seconds()
+        except Exception:
+            left=None
+        row['over_need']=str(bot.over_need(gap, max(left, 0), CFG.get('entry_seconds', 300))) if gap is not None and left is not None else None
+        vols=minute_volumes(row.get('symbol'), fetch=False) if row.get('symbol') else []
+        ratio=bot.volume_ratio(vols)
+        row['volume_ratio']=None if ratio is None else round(ratio, 2)
+        row['volume_hot']=bool(bot.volume_surge(vols))
+        markets.append(row)
+    assets=[]
+    for item in bot.ASSETS:
+        spot=prices.get(item['symbol'])
+        assets.append({'series':item['series'],'symbol':item['symbol'],'name':item['name'],'spot':str(spot) if spot is not None else None})
+    return markets, assets
+
+def run_quotes():
+    """Push coin prices to the page without waiting on Kalshi or the trade ledger."""
+    mark=0.0
+    while True:
+        try:
+            prices=bot.peek_spots()
+            listed=FEED.get('listed') or []
+            if prices and listed:
+                with LOCK:
+                    history=STATE.get('history') if isinstance(STATE.get('history'), dict) else {}
+                markets, assets=board(listed, prices, history)
+                now_ts=time.time()
+                with LOCK:
+                    history=STATE.setdefault('history', {})
+                    if now_ts-mark>=1:
+                        mark=now_ts
+                        for symbol, price in prices.items():
+                            try:
+                                history[symbol]=(history.get(symbol, [])+[{'time':now_ts,'price':float(price)}])[-360:]
+                            except (TypeError, ValueError):
+                                continue
+                    btc=prices.get('BTC')
+                    live=sum(row.get('status')=='active' for row in markets)
+                    STATE.update(connected=True, error=None, updated=bot.utc().isoformat(), spot=str(btc) if btc is not None else None, spots={k:str(v) for k,v in prices.items()}, assets=assets, markets=markets, history=history, scan={'coins':len(bot.ASSETS),'priced':len(prices),'live':live})
+        except Exception:
+            pass
+        time.sleep(0.08)
+
+def run_rounds():
+    """Keep the Kalshi asks fresh on their own, so a slow settlement cannot freeze the cards."""
+    while True:
+        try:
+            found=bot.rounds()
+            if found:
+                FEED['listed']=found
+                refresh_one_depth(found)
+        except Exception as exc:
+            if '429' in str(exc) or 'Too Many Requests' in str(exc):
+                time.sleep(8)
+            else:
+                time.sleep(0.5)
+            continue
+        time.sleep(1.2)
+
+def refresh_one_depth(listed):
+    """One order book per pass. Over and Under sizes then show on that coin's card."""
+    active=[item for item in listed or [] if item.get('status')=='active' and item.get('ticker')]
+    if not active:
+        return
+    market=active[refresh_one_depth.n % len(active)]
+    refresh_one_depth.n += 1
+    ticker=market['ticker']
+    try:
+        book=bot.get(bot.API+'/markets/'+urllib.parse.quote(ticker, safe='')+'/orderbook', ttl=2)
+        depth=bot.side_depth(book)
+    except Exception:
+        return
+    if not depth:
+        return
+    with LOCK:
+        DEPTH[ticker]=depth
+
+refresh_one_depth.n=0
+
+def run_books():
+    while True:
+        try:
+            bot.refresh_books(max_age=1)
+        except Exception:
+            pass
+        time.sleep(0.25)
+
+_ROUND_KEY=re.compile(r'-(\d{2}[A-Z]{3}\d{6})-')
+
+def round_key(ticker):
+    match=_ROUND_KEY.search(str(ticker or ''))
+    return match.group(1) if match else ''
+
+def round_scores(trades):
+    """One settled score per 15-minute round, newest first. Open tickets stay out of the net."""
+    buckets={}
+    for trade in trades or []:
+        key=round_key(trade.get('ticker'))
+        if not key:
+            continue
+        row=buckets.get(key)
+        if row is None:
+            row={'key':key,'net':bot.D(0),'wins':0,'losses':0,'open':0,'trades':0}
+            buckets[key]=row
+        row['trades']+=1
+        if not trade.get('closed'):
+            row['open']+=1
+            continue
+        try:
+            net=bot.D(trade['payout'])-bot.D(trade['cost'])
+        except (TypeError, ValueError, ArithmeticError):
+            continue
+        row['net']+=net
+        if net>0:
+            row['wins']+=1
+        else:
+            row['losses']+=1
+    def newest(row):
+        stamp=bot.close_of('X-'+row['key']+'-00')
+        return stamp.timestamp() if stamp else 0
+    found=list(buckets.values())
+    for row in found:
+        row['net']=float(row['net'].quantize(bot.D('0.01')))
+    found.sort(key=newest, reverse=True)
+    return found
+
+def live_trades(trades, seconds=180):
+    """Open tickets, plus closes from the last few minutes. The full ledger is a separate read."""
+    cutoff=time.time()-seconds
+    kept=[]
+    for trade in trades or []:
+        if not trade.get('closed'):
+            kept.append(trade)
+            continue
+        try:
+            if bot.stamp(trade['closed']).timestamp()>=cutoff:
+                kept.append(trade)
+        except Exception:
+            kept.append(trade)
+    return kept
+
+def snapshot():
+    with LOCK:
+        snap=dict(STATE)
+        snap['markets']=list(STATE.get('markets') or [])
+        snap['trades']=list(STATE.get('trades') or [])
+        snap['history']={key:list(val) if isinstance(val, list) else val for key, val in (STATE.get('history') or {}).items()}
+        settings=dict(CFG)
+    snap['wanted']=bot.wanted_marks(snap.get('trades'))
+    snap['round_scores']=round_scores(snap.get('trades'))
+    snap['trades']=live_trades(snap.get('trades'))
+    snap['settings']=settings
+    snap['token']=TOKEN
+    snap['server_time']=bot.utc().isoformat()
+    return snap
+
 def worker():
     db=bot.database(ROOT/'paper.sqlite3')
     last_settle=0.0
     last_work=0.0
     last_review=0.0
+    threading.Thread(target=run_quotes, name='quotes', daemon=True).start()
+    threading.Thread(target=run_rounds, name='rounds', daemon=True).start()
+    threading.Thread(target=run_books, name='books', daemon=True).start()
     while True:
         try:
             claim_unnamed(db)
@@ -357,11 +981,13 @@ def worker():
                     STATE['cash']=BANKROLL
                     STATE['reserved']='0'
                     STATE['realized']='0'
+                    STATE['coin_nets']={}
                     STATE['wins']=0
                     STATE['settled']=0
                     STATE['trades']=[]
                     STATE['message']='Cash is back to $25. Wins and losses are cleared.'
                     STATE['message_time']=time.time()
+                    STATE['epoch']=int(STATE.get('epoch') or 0)+1
             if adds:
                 bump=bot.D(BANKROLL)*adds
                 with WALLET, db:
@@ -380,69 +1006,30 @@ def worker():
             if RELOAD['wait']:
                 still={row[0] for row in db.execute('SELECT ticker FROM trades WHERE closed IS NULL')}
                 RELOAD['wait']=RELOAD['wait'] & still
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                listed_job=pool.submit(bot.rounds)
-                prices_job=pool.submit(bot.spots)
-                listed=listed_job.result()
-                prices_job.result()
-                prices=bot.spots()
-            if not prices:raise ValueError('Spot prices are unavailable')
-            bot.refresh_books()
-            prices=bot.spots()
-            anchor=prices.get('BTC')
-            history=STATE.get('history') if isinstance(STATE.get('history'),dict) else {}
-            def moved(symbol):
-                vals=[]
-                for point in history.get(symbol) or []:
-                    try:vals.append(float(point['price']))
-                    except (TypeError, ValueError, KeyError):continue
-                if len(vals)<8:return None
-                return max(vals)-min(vals)
-            btc_move=moved('BTC')
-            markets=[]
-            for raw in listed:
-                row=bot.view(raw)
-                spot=prices.get(row.get('symbol'))
-                reference=row.get('floor_strike') if row.get('floor_strike') not in (None,'') else (spot if spot is not None else None)
-                coin_move=moved(row.get('symbol'))
-                gap=bot.required_gap(CFG, reference, anchor, coin_move, btc_move, row.get('symbol')) if reference is not None else None
-                row['coin_move']=coin_move
-                row['btc_move']=btc_move
-                row['spot']=str(spot) if spot is not None else None
-                row['cushion']=str(gap) if gap is not None else None
-                try:
-                    left=(bot.stamp(row['close_time'])-bot.utc()).total_seconds()
-                except Exception:
-                    left=None
-                row['over_need']=str(bot.over_need(gap, max(left, 0), CFG.get('entry_seconds', 300))) if gap is not None and left is not None else None
-                vols=minute_volumes(row.get('symbol'), fetch=False) if row.get('symbol') else []
-                ratio=bot.volume_ratio(vols)
-                row['volume_ratio']=None if ratio is None else round(ratio, 2)
-                row['volume_hot']=bool(bot.volume_surge(vols))
-                markets.append(row)
-            assets=[]
-            for item in bot.ASSETS:
-                spot=prices.get(item['symbol'])
-                assets.append({'series':item['series'],'symbol':item['symbol'],'name':item['name'],'spot':str(spot) if spot is not None else None})
+            if time.monotonic()-last_work<0.8:
+                time.sleep(0.15)
+                continue
+            listed=list(FEED.get('listed') or [])
+            prices=bot.peek_spots() or bot.spots()
+            if not prices or not listed:
+                time.sleep(0.2)
+                continue
             with LOCK:
+                history=STATE.get('history') if isinstance(STATE.get('history'),dict) else {}
                 cfg=json.loads(json.dumps(CFG))
+            markets, assets=board(listed, prices, history)
+            anchor=prices.get('BTC')
+            def moved(symbol):
+                return price_span(history, symbol)
+            btc_move=moved('BTC')
             def publish(message=None, announce=False, record_prices=True):
+                hydrated=hydrate(db)
+                presets=bot.account_presets(db, named_presets())
                 with LOCK:
-                    history=STATE.get('history') if isinstance(STATE.get('history'),dict) else {}
-                    if record_prices:
-                        now_ts=time.time()
-                        for symbol,price in prices.items():
-                            history[symbol]=(history.get(symbol,[])+[{'time':now_ts,'price':float(price)}])[-360:]
-                    btc=prices.get('BTC')
-                    live=sum(row.get('status')=='active' for row in markets)
-                    STATE.update(connected=True,error=None,updated=bot.utc().isoformat(),spot=str(btc) if btc is not None else None,spots={k:str(v) for k,v in prices.items()},assets=assets,markets=markets,history=history,account=ACCOUNT['data'],scan={'coins':len(bot.ASSETS),'priced':len(prices),'live':live},presets=bot.account_presets(db, named_presets()),**hydrate(db))
+                    STATE.update(account=ACCOUNT['data'], presets=presets, **hydrated)
                     if message and (announce or message!=STATE.get('message')):
                         STATE['message']=message
                         STATE['message_time']=time.time()
-            publish(record_prices=False)
-            if time.monotonic()-last_work<0.8:
-                time.sleep(0.2)
-                continue
             refresh_volumes()
             with LOCK:
                 commands=COMMANDS[:];COMMANDS.clear()
@@ -450,98 +1037,142 @@ def worker():
             bought=[]
             for cmd in commands:
                 try:
+                    book_markets=markets
+                    if cmd.get('action')=='buy':
+                        extra=next((item for item in BOARD['rows'] if item.get('ticker')==cmd.get('ticker')), None)
+                        if extra:
+                            book_markets=markets+[extra]
                     with WALLET:
-                        message=execute(db,cmd,markets,prices,cfg)
+                        message=execute(db,cmd,book_markets,prices,cfg)
                     if str(message).startswith('Bought '):bought.append(message)
                 except Exception as exc:message='Skipped: '+str(exc)
             if cfg['auto'] and not RELOAD['wait']:
                 notes=[]
                 bankroll=bot.cash(db)
-                seats=set()
-                for raw in listed:
-                    if raw.get('status')!='active':continue
-                    if not cfg['market_enabled'].get(raw['ticker'],True):continue
-                    meta=bot.asset_of(raw['ticker'])
-                    if not meta or meta['symbol'] in seats:continue
-                    if bot.busy(db,raw['ticker']) or db.execute('SELECT 1 FROM trades WHERE ticker=?',(raw['ticker'],)).fetchone():continue
-                    seats.add(meta['symbol'])
-                ready=[]
-                for raw in listed:
-                    if raw.get('status')!='active':continue
-                    if not cfg['market_enabled'].get(raw['ticker'],True):continue
-                    if bot.busy(db,raw['ticker']) or db.execute('SELECT 1 FROM trades WHERE ticker=?',(raw['ticker'],)).fetchone():continue
-                    meta=bot.asset_of(raw['ticker'])
-                    spot=bot.book_mid(meta['symbol'], 0.35) if meta else None
-                    if spot is None:
-                        notes.append('Auto skipped '+raw['ticker']+': The live price did not answer')
-                        continue
-                    if meta and bot.volume_surge(minute_volumes(meta['symbol'])):
-                        ratio=bot.volume_ratio(minute_volumes(meta['symbol']))
-                        shown=f'{ratio:.1f}×' if ratio is not None else 'twice'
-                        notes.append('Auto skipped '+raw['ticker']+': The last three minutes traded '+shown+' a normal minute')
-                        continue
-                    side=bot.signal(raw,spot,bot.utc(),cfg,anchor=anchor,coin_move=moved(meta['symbol']) if meta else None,btc_move=btc_move)
-                    if side:ready.append((raw, side, moved(meta['symbol']) if meta else None))
-                if ready:
-                    with ThreadPoolExecutor(max_workers=len(ready)) as pool:
-                        jobs={pool.submit(pull_book, raw['ticker'], side): (raw, side, coin_move) for raw, side, coin_move in ready}
-                        pulled=[(job.result(), *jobs[job]) for job in jobs]
-                    priced=[]
-                    for book, raw, side, coin_move in pulled:
-                        quote=(book or {}).get('quote')
-                        if (book or {}).get('error') or not quote:
-                            notes.append('Auto skipped '+raw['ticker']+': '+((book or {}).get('error') or 'No executable ask on the book'))
+                if str(cfg.get('kalman') or '0')=='1':
+                    for note in kalman_buys(db, listed, history, cfg, bankroll):
+                        notes.append(note)
+                        if str(note).startswith('Bought '):bought.append(note)
+                else:
+                    for note in pop_buys(db, listed, history, cfg, bankroll):
+                        notes.append(note)
+                        if str(note).startswith('Bought '):bought.append(note)
+                    seats=set()
+                    for raw in listed:
+                        if raw.get('status')!='active':continue
+                        if not cfg['market_enabled'].get(raw['ticker'],True):continue
+                        meta=bot.asset_of(raw['ticker'])
+                        if not meta or meta['symbol'] in seats:continue
+                        if bot.busy(db,raw['ticker']) or bot.traded_market(db,raw['ticker']):continue
+                        seats.add(meta['symbol'])
+                    ready=[]
+                    for raw in listed:
+                        if raw.get('status')!='active':continue
+                        if not cfg['market_enabled'].get(raw['ticker'],True):continue
+                        if bot.busy(db,raw['ticker']) or bot.traded_market(db,raw['ticker']):continue
+                        meta=bot.asset_of(raw['ticker'])
+                        spot=bot.book_mid(meta['symbol'], 0.35) if meta else None
+                        if spot is None:
+                            notes.append('Auto skipped '+raw['ticker']+': The live price did not answer')
                             continue
-                        if quote[0] < bot.D(cfg['min_price']):
-                            notes.append('Auto skipped '+raw['ticker']+': Ask is below your minimum odds')
+                        side=bot.signal(raw,spot,bot.utc(),cfg,anchor=anchor,coin_move=moved(meta['symbol']) if meta else None,btc_move=btc_move)
+                        if not side:
                             continue
-                        blocked=bot.skip_band(side, quote[0])
-                        if blocked:
-                            notes.append('Auto skipped '+raw['ticker']+': '+blocked)
+                        if str(cfg.get('over_only') or '0')=='1' and side!='yes':
                             continue
-                        if bot.spread_wide((book or {}).get('book'), side):
-                            width=bot.book_spread(book.get('book'), side)
-                            notes.append('Auto skipped '+raw['ticker']+': The book is '+bot._cents(width)+' wide')
+                        def recent(symbol, _history=history):
+                            now_ts=time.time()
+                            vals=[]
+                            for point in _history.get(symbol) or []:
+                                try:
+                                    if now_ts-float(point['time'])<=75:
+                                        vals.append(float(point['price']))
+                                except (TypeError, ValueError, KeyError):
+                                    continue
+                            return vals
+                        rip=str(cfg.get('momentum') or '0')=='1' and bot.ripping(recent(meta['symbol']), side)
+                        if meta and not rip and bot.volume_surge(minute_volumes(meta['symbol'])):
+                            ratio=bot.volume_ratio(minute_volumes(meta['symbol']))
+                            shown=f'{ratio:.1f}×' if ratio is not None else 'twice'
+                            notes.append('Auto skipped '+raw['ticker']+': The last three minutes traded '+shown+' a normal minute')
                             continue
-                        priced.append((book, raw, side, coin_move, quote))
-                    open_rows=db.execute('SELECT side,cost FROM trades WHERE closed IS NULL').fetchall()
-                    held={'yes':sum((bot.D(cost) for s,cost in open_rows if s=='yes'), bot.D(0)), 'no':sum((bot.D(cost) for s,cost in open_rows if s=='no'), bot.D(0))}
-                    side_cap=bot.same_side_cap(bankroll, held['yes'], held['no'])
-                    fair=bot.fair_stake(bankroll, cfg['allocation'], max(len(seats), len(priced)))
-                    for book, raw, side, coin_move, quote in priced:
-                        room=side_cap-held[side]
-                        if room <= 0:
-                            notes.append('Auto skipped '+raw['ticker']+': '+('Over' if side=='yes' else 'Under')+' already holds half the bankroll')
-                            continue
-                        try:
-                            left=(bot.stamp(raw['close_time'])-bot.utc()).total_seconds()
-                        except Exception:
-                            left=None
-                        seats_n=max(len(seats), len(priced))
-                        if bot.confident_finish(quote[0], left):
-                            stake=min(bot.fair_stake(bankroll, cfg['allocation'], seats_n, '250'), room)
-                        else:
-                            stake=(min(fair, room)*bot.edge_scale(quote[0])).quantize(bot.D('0.01'), rounding=bot.ROUND_FLOOR)
-                        if stake < bot.D('1'):
-                            notes.append('Auto skipped '+raw['ticker']+': The ask leaves too little room to size a ticket')
-                            continue
-                        held[side]+=stake
-                        try:
-                            with WALLET:
-                                note=execute(db,{'action':'buy','ticker':raw['ticker'],'side':side,'automatic':True,'stake':str(stake),'fair':True,'known':raw,'coin_move':coin_move,'btc_move':btc_move,'pulled':book},markets,prices,cfg)
-                            notes.append(note)
-                            if str(note).startswith('Bought '):bought.append(note)
-                        except Exception as exc:notes.append('Auto skipped '+raw['ticker']+': '+str(exc))
+                        ready.append((raw, side, moved(meta['symbol']) if meta else None, rip))
+                    if ready:
+                        with ThreadPoolExecutor(max_workers=len(ready)) as pool:
+                            jobs={pool.submit(pull_book, raw['ticker'], side): (raw, side, coin_move, rip) for raw, side, coin_move, rip in ready}
+                            pulled=[(job.result(), *jobs[job]) for job in jobs]
+                        priced=[]
+                        for book, raw, side, coin_move, rip in pulled:
+                            quote=(book or {}).get('quote')
+                            if (book or {}).get('error') or not quote:
+                                notes.append('Auto skipped '+raw['ticker']+': '+((book or {}).get('error') or 'No executable ask on the book'))
+                                continue
+                            rip_ask=rip and bot.momentum_band(quote[0], cfg.get('momentum_min_price') or '0.40', cfg.get('momentum_max_price') or '0.70')
+                            if quote[0] < bot.D(cfg['min_price']) and not rip_ask:
+                                notes.append('Auto skipped '+raw['ticker']+': Ask is below your minimum odds')
+                                continue
+                            blocked=bot.skip_band(side, quote[0])
+                            if blocked and not rip_ask:
+                                notes.append('Auto skipped '+raw['ticker']+': '+blocked)
+                                continue
+                            if bot.spread_wide((book or {}).get('book'), side):
+                                width=bot.book_spread(book.get('book'), side)
+                                notes.append('Auto skipped '+raw['ticker']+': The book is '+bot._cents(width)+' wide')
+                                continue
+                            priced.append((book, raw, side, coin_move, quote, rip_ask))
+                        open_rows=db.execute('SELECT side,cost FROM trades WHERE closed IS NULL').fetchall()
+                        held={'yes':sum((bot.D(cost) for s,cost in open_rows if s=='yes'), bot.D(0)), 'no':sum((bot.D(cost) for s,cost in open_rows if s=='no'), bot.D(0))}
+                        side_cap=bot.same_side_cap(bankroll, held['yes'], held['no'])
+                        have_rip=any(bot.D(price)<=bot.D(cfg.get('momentum_max_price') or '0.70') for (price,) in db.execute('SELECT price FROM trades WHERE closed IS NULL'))
+                        took_rip=False
+                        fair=bot.fair_stake(bankroll, cfg['allocation'], max(len(seats), len(priced)), cfg.get('stake_ceiling') or '50')
+                        for book, raw, side, coin_move, quote, rip_ask in priced:
+                            room=side_cap-held[side]
+                            if room <= 0:
+                                notes.append('Auto skipped '+raw['ticker']+': '+('Over' if side=='yes' else 'Under')+' already holds half the bankroll')
+                                continue
+                            try:
+                                left=(bot.stamp(raw['close_time'])-bot.utc()).total_seconds()
+                            except Exception:
+                                left=None
+                            seats_n=max(len(seats), len(priced))
+                            big=bot.D(cfg.get('big_ceiling') or '0')
+                            if rip_ask:
+                                if have_rip or took_rip:
+                                    notes.append('Auto skipped '+raw['ticker']+': This round already has a rip ticket')
+                                    continue
+                                stake=min(bot.fair_stake(bankroll, cfg['allocation'], seats_n, cfg.get('momentum_ceiling') or '40'), room)
+                                took_rip=True
+                            elif big>40 and bot.confident_finish(quote[0], left, cfg.get('big_min_price') or '0.85', cfg.get('big_seconds') or 180):
+                                view=next((item for item in markets if item.get('ticker')==raw['ticker']), None)
+                                meta=bot.asset_of(raw.get('ticker') or '')
+                                cushion=bot.required_gap(cfg, raw.get('floor_strike'), anchor, coin_move, btc_move, meta['symbol'] if meta else None)
+                                clear=bot.past_full_cushion(side, (view or {}).get('spot'), raw.get('floor_strike'), cushion)
+                                roof=big if clear else bot.D(cfg.get('stake_ceiling') or '50')
+                                stake=(min(bot.fair_stake(bankroll, cfg['allocation'], seats_n, roof), room)*bot.edge_scale(quote[0])).quantize(bot.D('0.01'), rounding=bot.ROUND_FLOOR)
+                            else:
+                                stake=(min(fair, room)*bot.edge_scale(quote[0])).quantize(bot.D('0.01'), rounding=bot.ROUND_FLOOR)
+                            if stake < bot.D('1'):
+                                notes.append('Auto skipped '+raw['ticker']+': The ask leaves too little room to size a ticket')
+                                continue
+                            held[side]+=stake
+                            try:
+                                with WALLET:
+                                    note=execute(db,{'action':'buy','ticker':raw['ticker'],'side':side,'automatic':True,'stake':str(stake),'fair':True,'known':raw,'coin_move':coin_move,'btc_move':btc_move,'pulled':book},markets,prices,cfg)
+                                notes.append(note)
+                                if str(note).startswith('Bought '):bought.append(note)
+                            except Exception as exc:notes.append('Auto skipped '+raw['ticker']+': '+str(exc))
                 doubles=[]
-                for ticker,side,cost,doubled,halved in db.execute('SELECT ticker,side,cost,doubled,halved FROM trades WHERE closed IS NULL'):
-                    if int(doubled or 0) or int(halved or 0):continue
-                    market=next((item for item in markets if item['ticker']==ticker), None)
-                    if not market or market.get('status')!='active':continue
-                    try:
-                        left=(bot.stamp(market['close_time'])-bot.utc()).total_seconds()
-                    except Exception:
-                        continue
-                    if 0<left<=120:doubles.append((ticker, side, cost, left))
+                if str(cfg.get('allow_double') or '1')!='0':
+                    for ticker,side,cost,doubled,halved,play in db.execute('SELECT ticker,side,cost,doubled,halved,play FROM trades WHERE closed IS NULL'):
+                        if play=='pop' or '#' in str(ticker) or int(doubled or 0) or int(halved or 0):continue
+                        market=next((item for item in markets if item['ticker']==ticker), None)
+                        if not market or market.get('status')!='active':continue
+                        try:
+                            left=(bot.stamp(market['close_time'])-bot.utc()).total_seconds()
+                        except Exception:
+                            continue
+                        if 0<left<=120:doubles.append((ticker, side, cost, left))
                 if doubles:
                     with ThreadPoolExecutor(max_workers=len(doubles)) as pool:
                         jobs={pool.submit(pull_book, ticker, side):(ticker, side, cost, left) for ticker, side, cost, left in doubles}
@@ -560,6 +1191,11 @@ def worker():
                                 if str(note).startswith('Doubled '):bought.append(note)
                             except Exception as exc:notes.append('Double skipped '+ticker+': '+str(exc))
                 if not bought and notes:message=notes[-1]
+            for note in pop_exits(db, markets, cfg):
+                if str(note).startswith('Sold '):
+                    bought.append(note)
+                elif not bought:
+                    message=note
             stops=[]
             for ticker,side,n,cost,bid,spot,strike,close in _stop_candidates(db, markets):
                 if not bot.underwater(n, bid, cost, cfg['estimated_fee_rate'], cfg.get('stop_loss','0.30')):continue
@@ -594,7 +1230,9 @@ def worker():
             if now_mono-ACCOUNT['time']>=30:
                 ACCOUNT['data']=bot.account();ACCOUNT['time']=now_mono
             publish(record_prices=False)
+            publish(record_prices=False)
             last_work=time.monotonic()
+            other_board()
         except Exception as exc:
             limited='429' in str(exc) or 'Too Many Requests' in str(exc)
             with LOCK:
@@ -668,6 +1306,13 @@ class Handler(BaseHTTPRequestHandler):
                 kind='video/mp4' if name.endswith('.mp4') else 'image/jpeg'
                 return self.send_media(file,kind)
             return self.send(404,{'error':'Not found'})
+        if target.path.startswith('/coins/'):
+            name=Path(target.path).name
+            folder=(ROOT/'assets'/'coins').resolve()
+            file=(folder/name).resolve()
+            if file.is_file() and file.parent==folder and name.endswith(('.png','.jpg')):
+                return self.send_media(file,'image/png' if name.endswith('.png') else 'image/jpeg')
+            return self.send(404,{'error':'Not found'})
         if target.path.startswith('/chips/'):
             name=Path(target.path).name
             folder=(ROOT/'assets'/'chips').resolve()
@@ -692,8 +1337,36 @@ class Handler(BaseHTTPRequestHandler):
             span=(query.get('span') or ['15m'])[0]
             try:return self.send(200,candles(symbol, span))
             except ValueError as exc:return self.send(400,{'error':str(exc)})
-        if self.path=='/api/state':
-            with LOCK:return self.send(200,{**STATE,'settings':CFG,'token':TOKEN,'server_time':bot.utc().isoformat()})
+        if target.path=='/api/others':
+            query=urllib.parse.parse_qs(target.query)
+            q=(query.get('q') or [''])[0].strip().lower()
+            cat=(query.get('cat') or ['All'])[0]
+            try: page=max(0, int((query.get('page') or ['0'])[0]))
+            except ValueError: page=0
+            rows=BOARD['rows']
+            if q:
+                rows=[row for row in rows if q in f"{row.get('title','')} {row.get('subtitle','')} {row.get('category','')} {row.get('ticker','')}".lower()]
+            counts={}
+            for row in rows:
+                name=row.get('category') or 'Other'
+                counts[name]=counts.get(name, 0)+1
+            if cat and cat!='All':
+                rows=[row for row in rows if (row.get('category') or 'Other')==cat]
+            size=36
+            pages=max(1, (len(rows)+size-1)//size)
+            if page>=pages: page=pages-1
+            start=page*size
+            tabs=[{'name':name, 'count':counts[name]} for name in sorted(counts, key=lambda name: (-counts[name], name))]
+            return self.send(200, {'markets':rows[start:start+size], 'total':len(rows), 'page':page, 'pages':pages, 'done':BOARD['done'], 'tabs':tabs})
+        if target.path=='/api/trades':
+            wanted=(urllib.parse.parse_qs(target.query).get('round') or [''])[0]
+            with LOCK:
+                trades=list(STATE.get('trades') or [])
+            if wanted:
+                trades=[trade for trade in trades if round_key(trade.get('ticker'))==wanted]
+            return self.send(200, trades)
+        if target.path=='/api/state':
+            return self.send(200, snapshot())
         if self.path=='/api/export':
             with LOCK: trades=list(STATE.get('trades',[]))
             out=io.StringIO();writer=csv.DictWriter(out,fieldnames=['ticker','side','contracts','price','fee','cost','opened','closed','payout']);writer.writeheader();writer.writerows(trades)
@@ -707,6 +1380,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<size<8192:raise ValueError('Invalid request size')
             body=json.loads(self.rfile.read(size))
             order=None
+            live_order=None
             with LOCK:
                 if self.path=='/api/settings':
                     config(body)
@@ -720,14 +1394,27 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path=='/api/preset':
                     preset=next((p for p in bot.PRESETS+named_presets() if p['id']==body.get('id')), None)
                     if not preset:raise ValueError('Unknown preset')
-                    for key in ('min_price','max_price','entry_seconds','price_cushion','allocation','stop_loss'):
-                        if key in preset:CFG[key]=preset[key]
-                    CFG['preset_id']=preset['id']
-                    save()
+                    use_preset(preset)
                 elif self.path=='/api/auto':CFG['auto']=bool(body['enabled']);save()
                 elif self.path=='/api/reload':RELOAD['adds']+=1
                 elif self.path=='/api/reset':RESET['go']=True
                 elif self.path=='/api/watch':CFG['market_enabled'][body['ticker']]=bool(body['enabled']);save()
+                elif self.path=='/api/live-order':
+                    if str(CFG.get('live') or '0')!='1':
+                        raise ValueError('Live trading is off')
+                    if body.get('confirm')!='place the live order':
+                        raise ValueError('Live order was not confirmed')
+                    cap=bot.D(CFG.get('live_cap') or '5')
+                    amount=bot.D(body.get('amount'))
+                    limit=bot.D(body.get('limit'))
+                    if not amount.is_finite() or not limit.is_finite() or amount<=0 or not bot.D('0.01')<=limit<1:
+                        raise ValueError('Live price or size is not valid')
+                    if amount>cap:
+                        raise ValueError('That is over the live cap of $'+str(cap))
+                    count=int(amount/limit)
+                    if count<1:
+                        raise ValueError('Live price or size is not valid')
+                    live_order=(body.get('ticker'), body.get('side'), limit, count)
                 elif self.path=='/api/order':
                     if body.get('action') not in ('buy','sell'):raise ValueError('Invalid action')
                     if body['action']=='buy':
@@ -738,6 +1425,10 @@ class Handler(BaseHTTPRequestHandler):
                         if bot.D(body['limit'])>=1:raise ValueError('Limit must be below $1')
                     order=(dict(body), json.loads(json.dumps(CFG)))
                 else:return self.send(404,{'error':'Not found'})
+            if live_order:
+                ticker, side, limit, count=live_order
+                result=bot.submit_live(ticker, side, limit, count, armed=True)
+                return self.send(200, {'ok':True, 'message':'Live order accepted', 'order':result})
             if order:
                 note=fill_now(*order)
                 return self.send(200,{'ok':True,'message':note})

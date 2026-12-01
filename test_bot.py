@@ -100,13 +100,22 @@ class Rules(unittest.TestCase):
         self.assertTrue(bot.confident_finish('0.85', 120))
         self.assertFalse(bot.confident_finish('0.84', 60))
         self.assertFalse(bot.confident_finish('0.90', 181))
+        self.assertTrue(bot.ripping([1, 1.1, 1.2, 1.4, 1.8], 'yes'))
+        self.assertFalse(bot.ripping([1, 1.1, 1.2, 1.4, 1.8], 'no'))
+        self.assertFalse(bot.ripping([1, 1.4, 1.1, 1.5, 1.2], 'yes'))
+        self.assertTrue(bot.momentum_band('0.55'))
+        self.assertFalse(bot.momentum_band('0.85'))
+        self.assertTrue(bot.confident_finish('0.96', 50, '0.95', 60))
+        self.assertFalse(bot.confident_finish('0.90', 50, '0.95', 60))
         self.assertTrue(bot.double_down('0.95', 90))
         self.assertFalse(bot.double_down('0.94', 60))
         self.assertFalse(bot.double_down('0.99', 121))
         self.assertEqual(bot.skip_band('no', '0.82'), 'Under from 80¢ to 85¢ has been a losing band')
         self.assertEqual(bot.skip_band('no', '0.94'), 'Under from 90¢ to 99¢ does not pay enough when it misses')
-        self.assertIsNone(bot.skip_band('no', '0.87'))
+        self.assertEqual(bot.skip_band('no', '0.87'), '85¢ to 90¢ lost money on both sides')
+        self.assertEqual(bot.skip_band('yes', '0.87'), '85¢ to 90¢ lost money on both sides')
         self.assertIsNone(bot.skip_band('yes', '0.82'))
+        self.assertIsNone(bot.skip_band('yes', '0.91'))
         quiet=[1]*33
         self.assertAlmostEqual(bot.volume_ratio(quiet), 1)
         self.assertFalse(bot.volume_surge(quiet))
@@ -184,6 +193,120 @@ class Rules(unittest.TestCase):
         with patch('bot.get', return_value={'market':{'status':'closed','result':'yes'}}):
             bot.settle(db)
         self.assertEqual(bot.cash(db),bot.D('20.13'))
+    def test_kalman_uses_one_return_per_second_and_quarter_kelly(self):
+        import math
+        burst=[{'time':10,'price':100},{'time':10.4,'price':50},{'time':11,'price':100}]
+        self.assertAlmostEqual(bot.second_returns(burst)[0], math.log(100/50))
+        self.assertEqual(bot.second_returns([{'time':0,'price':1},{'time':2,'price':1}]), [])
+        mu=bot.kalman_mu([0.2], q=0.1, r=0.1, mu0=0, p0=0.1)
+        self.assertAlmostEqual(mu, (2/3)*0.2)
+        self.assertEqual(bot.fair_up_probability(100, 100, 0, 0.2, 25), 0.5)
+        self.assertIsNone(bot.fair_up_probability(100, 100, 0, 0.2, 0))
+        outlay=bot.kelly_outlay(1000, 0.70, '0.40', '0', '0.25', '0.02')
+        self.assertEqual(outlay, bot.D('125.00'))
+        self.assertIsNone(bot.kelly_outlay(1000, 0.41, '0.40', '0', '0.25', '0.02'))
+        self.assertEqual(bot.usable_drift(1e-5, 9.5e-8), 0.0)
+        found=bot.kalman_drift([0.05], q='1e-8', r='1e-6', mu0='0', p0='1e-8')
+        self.assertGreater(abs(bot.usable_drift(*found)), 0)
+        self.assertEqual(bot.fair_up_probability(100, 100, 0, 0.0001, 300), 0.5)
+    def test_wanted_marks_a_small_ticket_that_pays(self):
+        trades=[
+            {'ticker':'KXBTC15M-TEST','closed':'x','cost':'10','payout':'45'},
+            {'ticker':'KXETH15M-TEST','closed':'x','cost':'30','payout':'70'},
+            {'ticker':'KXSOL15M-TEST','closed':'x','cost':'200','payout':'800'},
+            {'ticker':'KXDOGE15M-TEST','closed':'x','cost':'15','payout':'18'},
+        ]
+        marks=bot.wanted_marks(trades)
+        self.assertEqual(marks['BTC']['heist'], 2)
+        self.assertEqual(marks['BTC']['paid'], 1)
+        self.assertEqual(marks['ETH']['heist'], 1)
+        self.assertEqual(marks['ETH']['paid'], 1)
+        self.assertEqual(marks['SOL'], {'heist': 0, 'paid': 1})
+        self.assertNotIn('DOGE', marks)
+    def test_a_coin_within_a_fifth_of_a_percent_is_too_close(self):
+        self.assertFalse(bot.far_enough(59632, 59631, '0.20'))
+        self.assertTrue(bot.far_enough(59751, 59631, '0.20'))
+        self.assertTrue(bot.far_enough(100, 100, '0'))
+    def test_full_cushion_is_required_before_the_large_size(self):
+        self.assertTrue(bot.past_full_cushion('yes', 59651, 59631, 20))
+        self.assertFalse(bot.past_full_cushion('yes', 59640, 59631, 20))
+        self.assertTrue(bot.past_full_cushion('no', 59610, 59631, 20))
+        self.assertFalse(bot.past_full_cushion('no', 59625, 59631, 20))
+    def test_a_manual_coin_can_be_bought_twice_in_one_round(self):
+        db=bot.database(':memory:')
+        ticker='KXSOL15M-26NOV300845-45'
+        self.assertEqual(bot.trade_id(db, ticker), ticker)
+        self.assertTrue(bot.enter(db, ticker, 'yes', 2, bot.D('.40'), self.cfg, market=ticker))
+        second=bot.trade_id(db, ticker)
+        self.assertTrue(second.startswith(ticker+'#'))
+        self.assertTrue(bot.enter(db, second, 'no', 2, bot.D('.55'), self.cfg, market=ticker))
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM trades WHERE closed IS NULL').fetchone()[0], 2)
+        self.assertEqual({row[0] for row in db.execute('SELECT market FROM trades')}, {ticker})
+        self.assertTrue(bot.traded_market(db, ticker))
+        self.assertTrue(bot.busy(db, ticker))
+    def test_a_swing_buy_is_marked_so_it_can_be_sold_early(self):
+        db=bot.database(':memory:')
+        self.assertTrue(bot.enter(db,'KXSOL15M-26NOV300830-30','yes',10,bot.D('0.33'),self.cfg,play='pop'))
+        self.assertEqual(db.execute("SELECT play FROM trades").fetchone()[0], 'pop')
+    def test_pop_exit_banks_the_rise_and_flattens_when_five_minutes_remain(self):
+        self.assertEqual(bot.pop_exit('0.33', '0.42', 400, 10), 'gain')
+        self.assertIsNone(bot.pop_exit('0.51', '0.60', 400, 80))
+        self.assertIsNone(bot.pop_exit('0.33', '0.34', 280, 20, wrong_side=True))
+        self.assertIsNone(bot.pop_exit('0.33', '0.34', 280, 50))
+        self.assertEqual(bot.pop_exit('0.33', '0.34', 280, 50, wrong_side=True), 'flat')
+        self.assertEqual(bot.pop_exit('0.64', '0.40', 400, 80, wrong_side=True, underwater=True), 'stop')
+        self.assertEqual(bot.pop_exit('0.47', '0.70', 40, 60, late_entry=True), 'gain')
+        self.assertEqual(bot.pop_exit('0.47', '0.48', 40, 60, late_entry=True), 'flat')
+        self.assertEqual(bot.pop_exit('0.53', '0.70', 120, 40), 'gain')
+        self.assertIsNone(bot.pop_exit('0.53', '0.70', 120, 40, halved=True))
+        self.assertIsNone(bot.pop_exit('0.53', '0.55', 40, 60, late_entry=True, halved=True))
+        self.assertEqual(bot.order_body('KXXRP15M-26NOV302230-30', 'yes', '0.47', 10, 'abc')['side'], 'bid')
+        self.assertEqual(bot.order_body('KXXRP15M-26NOV302230-30', 'yes', '0.47', 10, 'abc')['price'], '0.4700')
+        under=bot.order_body('KXXRP15M-26NOV302230-30', 'no', '0.47', 10, 'abc')
+        self.assertEqual(under['side'], 'ask')
+        self.assertEqual(under['price'], '0.5300')
+        self.assertEqual(under['time_in_force'], 'immediate_or_cancel')
+        with self.assertRaises(RuntimeError):
+            bot.submit_live('KXXRP15M-26NOV302230-30', 'yes', '0.47', 1)
+    def test_swing_follows_a_fast_move_that_is_already_through_the_line(self):
+        now=1_000_000
+        up=[{'time': now-30+i, 'price': 100+i*0.02} for i in range(31)]
+        side, move=bot.swing_side(up, 100.6, 100)
+        self.assertEqual(side, 'yes')
+        self.assertGreater(move, 0.004)
+        self.assertIsNone(bot.swing_side(up, 99, 100)[0])
+        down=[{'time': now-30+i, 'price': 100-i*0.02} for i in range(31)]
+        self.assertEqual(bot.swing_side(down, 99.4, 100)[0], 'no')
+        flat=[{'time': now-30+i, 'price': 100} for i in range(31)]
+        self.assertIsNone(bot.swing_side(flat, 101, 100)[0])
+    def test_kalman_skips_an_under_priced_under_fifty_cents(self):
+        points=[{'time': i, 'price': 100+(i%2)*0.01} for i in range(30)]
+        book={'orderbook_fp': {'yes_dollars': [['0.70','100'],['0.69','100']], 'no_dollars': [['0.26','100'],['0.25','100']]}}
+        offer, reason=bot.kalman_offer(points, 90, 100, 60, book, 1000, '0', {'warmup_returns': 5, 'vol_lookback': 20, 'minimum_edge': '0.02', 'under_min_price': '0.50', 'under_max_price': '0.80'})
+        self.assertIsNone(offer)
+        self.assertIn('50', reason)
+    def test_side_depth_sums_each_book(self):
+        book={'orderbook_fp':{'yes_dollars':[['0.40','10'],['0.30','2.5']],'no_dollars':[['0.20','4']]}}
+        self.assertEqual(bot.side_depth(book), {'over':12.5,'under':4.0})
+        self.assertIsNone(bot.side_depth({}))
+    def test_account_pause_does_not_show_the_raw_error(self):
+        prior = getattr(bot.account, 'last', None)
+        try:
+            bot.account.last = None
+            with patch('bot.credentials', return_value=True), patch('bot.get', side_effect=RuntimeError('HTTP Error 429: Too Many Requests')):
+                paused = bot.account()
+            self.assertEqual(paused['error'], 'Kalshi is busy')
+            bot.account.last = {'connected': True, 'balance': '12.00', 'portfolio': '0.00', 'error': None}
+            with patch('bot.credentials', return_value=True), patch('bot.get', side_effect=RuntimeError('HTTP Error 429: Too Many Requests')):
+                kept = bot.account()
+            self.assertEqual(kept['balance'], '12.00')
+            self.assertTrue(kept['connected'])
+        finally:
+            if prior is None:
+                if hasattr(bot.account, 'last'):
+                    del bot.account.last
+            else:
+                bot.account.last = prior
     def test_determined_result_credits_without_waiting_for_finalized(self):
         db=bot.database(':memory:')
         bot.enter(db,'test','yes',6,bot.D('.80'),self.cfg)

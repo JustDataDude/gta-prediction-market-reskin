@@ -1,7 +1,8 @@
-"""Paper trading only. No credentials, order submission, or real money support."""
+"""Paper desk with a live Kalshi order path that stays off until it is armed."""
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import socket
@@ -30,6 +31,8 @@ _MISSING = {}
 _CACHE = {}
 _NET = threading.Lock()
 _PAUSE_UNTIL = 0.0
+_KALSHI_GAP = 0.15
+_KALSHI_NEXT = 0.0
 _SPOT_LOCK = threading.Lock()
 _STREAM_LOCK = threading.Lock()
 _STREAM_ON = False
@@ -89,6 +92,74 @@ def auth_headers(method, path):
         'KALSHI-ACCESS-SIGNATURE': base64.b64encode(raw).decode(),
     }
 
+def order_body(ticker, outcome, limit_price, count, client_order_id):
+    """One immediate-or-cancel order. The price is what that side pays.
+
+    Kalshi quotes the YES price. Buying Under is an ask at one minus the Under price.
+    """
+    if outcome not in ('yes', 'no'):
+        raise ValueError('Side must be Over or Under')
+    px, n = D(limit_price), D(count)
+    if not px.is_finite() or not n.is_finite() or not D('0.01') <= px <= D('0.99') or n < 1 or n != int(n):
+        raise ValueError('Live price or size is not valid')
+    yes_price = px if outcome == 'yes' else D(1)-px
+    yes_price = yes_price.quantize(D('0.0001'))
+    if not D('0.01') <= yes_price <= D('0.99'):
+        raise ValueError('Live price or size is not valid')
+    return {
+        'ticker': market_of(ticker),
+        'client_order_id': client_order_id,
+        'side': 'bid' if outcome == 'yes' else 'ask',
+        'count': f'{int(n)}.00',
+        'price': f'{yes_price:.4f}',
+        'time_in_force': 'immediate_or_cancel',
+        'self_trade_prevention_type': 'taker_at_cross',
+        'cancel_order_on_pause': True,
+    }
+
+def post(path, payload):
+    """Signed Kalshi write. Callers have to pass the armed check first."""
+    if not path.startswith('/trade-api/v2/'):
+        raise ValueError('Bad Kalshi path')
+    body = json.dumps(payload).encode()
+    headers = {'User-Agent': 'BTC-Paper-Bot/0.1', 'Accept': 'application/json', 'Content-Type': 'application/json'}
+    headers.update(auth_headers('POST', path))
+    request = urllib.request.Request('https://external-api.kalshi.com'+path, data=body, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        detail = ''
+        try:
+            parsed = json.loads(exc.read().decode('utf-8', 'replace')[:500])
+            detail = str(parsed.get('message') or parsed.get('code') or '')[:160]
+        except Exception:
+            detail = ''
+        raise RuntimeError('Kalshi refused the order ('+str(exc.code)+('): '+detail if detail else ')')) from None
+
+def submit_live(ticker, outcome, limit_price, count, armed=False):
+    """Send one real order. Refuses unless the caller has already armed live trading."""
+    if not armed:
+        raise RuntimeError('Live trading is off')
+    import uuid
+    payload = order_body(ticker, outcome, limit_price, count, uuid.uuid4().hex)
+    return post('/trade-api/v2/portfolio/events/orders', payload)
+
+def _kalshi_slot(url):
+    """One Kalshi read at a time, with a gap, so a burst is not answered with 429."""
+    global _KALSHI_NEXT
+    if 'kalshi.com' not in url:
+        return
+    with _NET:
+        now = time.monotonic()
+        if now < _PAUSE_UNTIL:
+            raise RuntimeError('HTTP Error 429: Too Many Requests')
+        slot = _KALSHI_NEXT if _KALSHI_NEXT > now else now
+        _KALSHI_NEXT = slot+_KALSHI_GAP
+    delay = slot-time.monotonic()
+    if delay > 0:
+        time.sleep(delay)
+
 def get(url, auth=False, ttl=0):
     """HTTP GET. ttl reuses a recent response. A 429 pauses every Kalshi call."""
     global _PAUSE_UNTIL
@@ -102,6 +173,7 @@ def get(url, auth=False, ttl=0):
         paused = 'kalshi.com' in url and now < _PAUSE_UNTIL
     if paused:
         raise RuntimeError('HTTP Error 429: Too Many Requests')
+    _kalshi_slot(url)
     headers = {'User-Agent': 'BTC-Paper-Bot/0.1', 'Accept': 'application/json'}
     if auth:
         headers.update(auth_headers('GET', urllib.parse.urlparse(url).path))
@@ -135,12 +207,24 @@ def account():
         data = get(API+'/portfolio/balance', auth=True)
         balance = D(data.get('balance_dollars') or 0).quantize(D('0.01'))
         portfolio = (D(data.get('portfolio_value') or 0)/D(100)).quantize(D('0.01'))
-        return {'connected': True, 'balance': str(balance), 'portfolio': str(portfolio), 'error': None}
+        result = {'connected': True, 'balance': str(balance), 'portfolio': str(portfolio), 'error': None}
+        account.last = result
+        return result
     except Exception as exc:
-        return {'connected': False, 'balance': None, 'portfolio': None, 'error': f'{type(exc).__name__}: {exc}'}
+        last = getattr(account, 'last', None)
+        if last and last.get('connected'):
+            return last
+        text = 'Kalshi is busy' if '429' in str(exc) or 'Too Many' in str(exc) else 'Kalshi did not answer'
+        return {'connected': False, 'balance': None, 'portfolio': None, 'error': text}
+
+def market_of(ticker, market=''):
+    """Kalshi id for a paper row. A repeat buy keeps that id and adds a suffix on the row."""
+    if market:
+        return str(market)
+    return str(ticker or '').split('#', 1)[0]
 
 def series_of(ticker):
-    return str(ticker).split('-', 1)[0]
+    return market_of(ticker).split('-', 1)[0]
 
 def asset_of(ticker):
     return BY_SERIES.get(series_of(ticker))
@@ -463,6 +547,12 @@ def ensure_spots():
         _STREAM_ON = True
         threading.Thread(target=_stream_spots, name='spot-stream', daemon=True).start()
 
+def peek_spots():
+    """Prices already in memory. This does not wait on the network."""
+    ensure_spots()
+    with _SPOT_LOCK:
+        return dict(_SPOTS['prices'])
+
 def spots():
     """Latest coin prices. The live stream wins; a quiet coin falls back to one REST read."""
     ensure_spots()
@@ -490,22 +580,25 @@ def spots():
 def account_presets(db, extra=None):
     """Win rate from this paper account only, split by the rule that placed the trade."""
     counts = {}
-    for preset, wins, losses in db.execute('''
+    nets = {}
+    for preset, wins, losses, net in db.execute('''
         SELECT preset,
                SUM(CASE WHEN CAST(payout AS REAL) > CAST(cost AS REAL) THEN 1 ELSE 0 END),
-               SUM(CASE WHEN CAST(payout AS REAL) < CAST(cost AS REAL) THEN 1 ELSE 0 END)
+               SUM(CASE WHEN CAST(payout AS REAL) < CAST(cost AS REAL) THEN 1 ELSE 0 END),
+               SUM(CAST(payout AS REAL) - CAST(cost AS REAL))
         FROM trades WHERE closed IS NOT NULL GROUP BY preset
     '''):
         counts[preset] = (int(wins or 0), int(losses or 0))
+        nets[preset] = float(net or 0)
     rows = []
     for preset in list(PRESETS) + list(extra or []):
         wins, losses = counts.get(preset['id'], (0, 0))
         signals = wins + losses
-        rows.append({**preset, 'wins': wins, 'losses': losses, 'signals': signals, 'rate': (wins / signals) if signals else None})
+        rows.append({**preset, 'wins': wins, 'losses': losses, 'signals': signals, 'rate': (wins / signals) if signals else None, 'net': round(nets.get(preset['id'], 0.0), 2)})
     return rows
 
 def view(market):
-    fields = ('ticker','status','close_time','open_time','floor_strike','strike_type','yes_ask_dollars','no_ask_dollars','yes_bid_dollars','no_bid_dollars','yes_bid_size_fp','no_bid_size_fp')
+    fields = ('ticker','status','close_time','open_time','floor_strike','strike_type','yes_ask_dollars','no_ask_dollars','yes_bid_dollars','no_bid_dollars','yes_bid_size_fp','no_bid_size_fp','volume_fp')
     row = {field: market.get(field) for field in fields}
     meta = asset_of(market.get('ticker', ''))
     if meta:
@@ -562,18 +655,275 @@ def hold_for_print(seconds_left, bid):
         return False
     return price.is_finite() and price < D('0.15')
 
-def confident_finish(price, seconds_left):
-    """True when the ask is at least 85¢ and three minutes or less remain."""
+def far_enough(spot, strike, minimum_percent):
+    """True when spot is at least minimum_percent away from the line. 0.20 means 0.20%."""
+    try:
+        spot, strike, pct = D(spot), D(strike), D(minimum_percent or 0)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+    if not spot.is_finite() or not strike.is_finite() or strike <= 0:
+        return False
+    if pct <= 0:
+        return True
+    return abs(spot-strike) >= strike*pct/D(100)
+
+def past_full_cushion(side, spot, strike, cushion):
+    """True when the coin is the full cushion past the line, not the smaller late distance."""
+    try:
+        gap = D(spot)-D(strike)
+        need = D(cushion)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+    if not gap.is_finite() or not need.is_finite() or need <= 0:
+        return False
+    return gap >= need if side == 'yes' else gap <= -need
+
+def confident_finish(price, seconds_left, min_price='0.85', max_seconds=180):
+    """True when the ask is high enough and little time remains. Defaults are 85¢ and three minutes."""
     try:
         left = float(seconds_left)
         px = D(price)
+        floor = D(min_price)
+        window = float(max_seconds)
     except (TypeError, ValueError):
         return False
-    return px.is_finite() and px >= D('0.85') and 0 < left <= 180
+    return px.is_finite() and floor.is_finite() and px >= floor and 0 < left <= window
+
+def ripping(prices, side):
+    """True when the recent prints ran one way. A choppy minute is not a rip."""
+    try:
+        vals = [float(p) for p in prices]
+    except (TypeError, ValueError):
+        return False
+    if len(vals) < 5 or side not in ('yes', 'no'):
+        return False
+    steps = len(vals)-1
+    rising = sum(1 for a, b in zip(vals, vals[1:]) if b >= a)
+    change = vals[-1]-vals[0]
+    if side == 'yes':
+        return change > 0 and rising >= steps*0.7
+    return change < 0 and (steps-rising) >= steps*0.7
+
+def swing_move(points, seconds=30):
+    """Signed percent change over the last window. None until the prints cover most of that window."""
+    ordered = []
+    for point in points or []:
+        try:
+            ordered.append((float(point['time']), float(point['price'])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    ordered.sort()
+    if len(ordered) < 8:
+        return None
+    end_t, end_p = ordered[-1]
+    start = None
+    for stamp, price in ordered:
+        if price > 0 and end_t-stamp <= float(seconds):
+            start = (stamp, price)
+            break
+    if start is None or end_p <= 0 or end_t-start[0] < float(seconds)*0.5:
+        return None
+    return (end_p-start[1])/start[1]
+
+def swing_side(points, spot, strike, seconds=30, minimum='0.004'):
+    """Over only if the coin ran up and is already above the line. Under is the mirror."""
+    move = swing_move(points, seconds)
+    if move is None:
+        return None, None
+    try:
+        need = float(minimum)
+        spot, strike = float(spot), float(strike)
+    except (TypeError, ValueError):
+        return None, None
+    if spot <= 0 or strike <= 0 or need <= 0:
+        return None, None
+    if move >= need and spot > strike:
+        return 'yes', move
+    if move <= -need and spot < strike:
+        return 'no', move
+    return None, move
+
+def pop_exit(entry, bid, seconds_left, age_seconds, gain='0.25', flatten_seconds=300, min_age=45, wrong_side=False, underwater=False, late_entry=False, halved=False):
+    """Sell half of a swing when the bid is up. The other half stays for the print.
+
+    A swing that never reaches that bid, and was bought inside the last 5 minutes,
+    is sold before the last 45 seconds. Once half is banked, that clock no longer sells the rest.
+    """
+    try:
+        entry, bid = D(entry), D(bid)
+        left, age = float(seconds_left), float(age_seconds)
+        gain = D(gain)
+        flatten, wait = float(flatten_seconds), float(min_age)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    if entry <= 0 or not entry.is_finite() or not bid.is_finite() or not 0 < bid < 1 or gain < 0:
+        return None
+    if not halved and bid >= entry*(D(1)+gain):
+        return 'gain'
+    if underwater and wrong_side:
+        return 'stop'
+    if not halved and late_entry and left <= 45 and age >= 15:
+        return 'flat'
+    if left <= flatten and age >= wait and wrong_side:
+        return 'flat'
+    return None
+
+def momentum_band(price, low='0.40', high='0.70'):
+    """A cheap enough ask that a win still pays, and not a long shot."""
+    try:
+        px = D(price)
+    except (TypeError, ValueError):
+        return False
+    return px.is_finite() and D(low) <= px <= D(high)
+
+def second_returns(points):
+    """One log return per pair of consecutive UTC seconds. A burst in one second is one price."""
+    buckets = {}
+    ordered = []
+    for point in points or []:
+        try:
+            ordered.append((float(point['time']), float(point['price'])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    ordered.sort()
+    for stamp_s, price in ordered:
+        if price <= 0 or price != price or price == float('inf'):
+            continue
+        buckets[int(stamp_s)] = price
+    seconds = sorted(buckets)
+    returns = []
+    for prev, nxt in zip(seconds, seconds[1:]):
+        if nxt == prev+1 and buckets[prev] > 0:
+            returns.append(math.log(buckets[nxt]/buckets[prev]))
+    return returns
+
+def kalman_drift(returns, q='1e-8', r='1e-6', mu0='0', p0='1e-8'):
+    """Scalar drift update. Returns the per-second drift and the filter's variance on it."""
+    try:
+        mu, cov, process, noise = float(mu0), float(p0), float(q), float(r)
+    except (TypeError, ValueError):
+        return None
+    if process <= 0 or noise <= 0 or cov <= 0:
+        return None
+    for value in returns:
+        if value != value or value in (float('inf'), float('-inf')):
+            return None
+        predicted = cov+process
+        gain = predicted/(predicted+noise)
+        mu = mu+gain*(value-mu)
+        cov = (1-gain)*predicted
+    if mu != mu or cov != cov or cov <= 0 or mu in (float('inf'), float('-inf')):
+        return None
+    return mu, cov
+
+def kalman_mu(returns, q='1e-8', r='1e-6', mu0='0', p0='1e-8'):
+    """Expected log return per second. The variance stays on kalman_drift."""
+    found = kalman_drift(returns, q, r, mu0, p0)
+    return None if found is None else found[0]
+
+def usable_drift(mu, variance):
+    """A drift inside the filter's own doubt is zero.
+
+    The doubt is about one second. Multiplying a wiggle by the minutes left
+    was pricing coins as sure things, including coins still on the other side of the line.
+    """
+    try:
+        mu, variance = float(mu), float(variance)
+    except (TypeError, ValueError):
+        return None
+    if mu != mu or variance != variance or variance <= 0 or mu in (float('inf'), float('-inf')):
+        return None
+    if abs(mu) < math.sqrt(variance):
+        return 0.0
+    return mu
+
+def fair_up_probability(spot, strike, mu, sigma, tau):
+    """Gaussian chance the coin finishes above the strike. No -0.5*sigma^2 term."""
+    try:
+        spot, strike, mu, sigma, tau = float(spot), float(strike), float(mu), float(sigma), float(tau)
+    except (TypeError, ValueError):
+        return None
+    if spot <= 0 or strike <= 0 or sigma <= 0 or tau <= 0:
+        return None
+    if any(value != value or value in (float('inf'), float('-inf')) for value in (spot, strike, mu, sigma, tau)):
+        return None
+    z = (math.log(spot/strike)+mu*tau)/(sigma*math.sqrt(tau))
+    if z != z or z in (float('inf'), float('-inf')):
+        return None
+    probability = 0.5*(1+math.erf(z/math.sqrt(2)))
+    if probability != probability:
+        return None
+    return min(1.0, max(0.0, probability))
+
+def kelly_outlay(cash, probability, ask, rate, fraction='0.25', minimum_edge='0.02'):
+    """f = fraction*(p-c)/(1-c). That fraction of cash includes the estimated fee."""
+    try:
+        cash, probability, ask = D(cash), D(str(probability)), D(ask)
+        fraction, minimum_edge = D(fraction), D(minimum_edge)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    if not all(item.is_finite() for item in (cash, probability, ask, fraction, minimum_edge)):
+        return None
+    if cash <= 0 or not 0 < ask < 1 or not 0 <= probability <= 1 or fraction <= 0:
+        return None
+    cost = ask+fee(1, ask, rate)
+    if not 0 < cost < 1:
+        return None
+    edge = probability-cost
+    if edge < minimum_edge:
+        return None
+    share = fraction*edge/(1-cost)
+    if share <= 0:
+        return None
+    outlay = (cash*share).quantize(D('.01'), rounding=ROUND_FLOOR)
+    return outlay if outlay >= 1 else None
+
+def kalman_offer(points, spot, strike, tau, book, cash, rate, cfg=None):
+    """Pick Over or Under when its fair chance beats the ask by the minimum edge. One side only."""
+    cfg = cfg or {}
+    returns = second_returns(points)
+    try:
+        warmup = int(cfg.get('warmup_returns') or 20)
+        lookback = int(cfg.get('vol_lookback') or 60)
+    except (TypeError, ValueError):
+        return None, 'the Kalman settings are not numbers'
+    if len(returns) < max(warmup, 2):
+        return None, 'Kalman is waiting for one-second prices'
+    window = returns[-max(lookback, 2):]
+    if len(window) < 2:
+        return None, 'Kalman is waiting for one-second prices'
+    sigma = max(statistics.stdev(window), float(cfg.get('vol_floor') or '0.0000001'))
+    found = kalman_drift(returns, cfg.get('kalman_q') or '1e-8', cfg.get('kalman_r') or '1e-6', cfg.get('kalman_mu0') or '0', cfg.get('kalman_p0') or '1e-8')
+    mu = None if found is None else usable_drift(*found)
+    probability = None if mu is None else fair_up_probability(spot, strike, mu, sigma, tau)
+    if probability is None:
+        return None, 'the fair chance is not available'
+    best = None
+    under_blocked = False
+    low = D(cfg.get('under_min_price') or '0.50')
+    high = D(cfg.get('under_max_price') or '0.80')
+    for side, chance in (('yes', probability), ('no', 1-probability)):
+        found = quote(book, side)
+        if not found or spread_wide(book, side):
+            continue
+        if side == 'no' and not low <= found[0] <= high:
+            under_blocked = True
+            continue
+        outlay = kelly_outlay(cash, chance, found[0], rate, cfg.get('kelly_fraction') or '0.25', cfg.get('minimum_edge') or '0.02')
+        if outlay is None:
+            continue
+        edge = D(str(chance))-(found[0]+fee(1, found[0], rate))
+        if best is None or edge > best['edge'] or (edge == best['edge'] and side == 'yes'):
+            best = {'side':side, 'stake':outlay, 'edge':edge}
+    if best is None:
+        if under_blocked:
+            return None, 'Under is only bought from 50¢ to 80¢'
+        return None, 'neither side clears the minimum edge'
+    return best, None
 
 def fair_stake(bankroll, allocation, seats, ceiling='40'):
     """One auto buy. The percent is a cap. Cash is split across every coin that can still enter this round.
-    The ceiling is $40, or $250 when the ticket is 85¢ or better with three minutes left."""
+    The ceiling is whatever this rule allows. $40 is the normal roof."""
     bankroll = D(bankroll)
     cap = (bankroll*D(allocation)).quantize(D('.01'), rounding=ROUND_FLOOR)
     share = (bankroll/max(1, int(seats))).quantize(D('.01'), rounding=ROUND_FLOOR)
@@ -611,6 +961,8 @@ def signal(market, spot, now, cfg=None, anchor=None, allow_settled=False, coin_m
     if target <= 0 or not target.is_finite() or not spot.is_finite():
         return None
     gap = spot-target
+    if not far_enough(spot, target, (cfg or {}).get('min_line_percent') or 0):
+        return None
     meta = asset_of(market.get('ticker', ''))
     cushion = required_gap(cfg, target if anchor is not None else None, anchor, coin_move, btc_move, meta['symbol'] if meta else None)
     seconds_left = (close-now).total_seconds()
@@ -660,6 +1012,25 @@ def same_side_cap(cash, yes_cost, no_cost, cap='0.50'):
     """Half of cash plus open tickets. One side cannot be bought past this amount."""
     equity = D(cash)+D(yes_cost)+D(no_cost)
     return (equity*D(cap)).quantize(D('0.01'), rounding=ROUND_FLOOR)
+
+def side_depth(book):
+    """Resting contracts on each side. Yes bids want Over. No bids want Under."""
+    try:
+        board = book['orderbook_fp']
+    except (KeyError, TypeError):
+        return None
+    found = {}
+    for name, key in (('over', 'yes_dollars'), ('under', 'no_dollars')):
+        total = 0.0
+        seen = False
+        for row in board.get(key) or []:
+            try:
+                total += float(row[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            seen = True
+        found[name] = round(total, 2) if seen else 0.0
+    return found
 
 def quote(book, side):
     # Buying YES crosses NO bids at 1 - NO bid, and vice versa.
@@ -769,6 +1140,12 @@ def database(path):
     columns = {row[1] for row in db.execute('PRAGMA table_info(trades)')}
     if 'doubled' not in columns:
         db.execute('ALTER TABLE trades ADD COLUMN doubled INTEGER NOT NULL DEFAULT 0')
+    columns = {row[1] for row in db.execute('PRAGMA table_info(trades)')}
+    if 'play' not in columns:
+        db.execute("ALTER TABLE trades ADD COLUMN play TEXT NOT NULL DEFAULT ''")
+    columns = {row[1] for row in db.execute('PRAGMA table_info(trades)')}
+    if 'market' not in columns:
+        db.execute("ALTER TABLE trades ADD COLUMN market TEXT NOT NULL DEFAULT ''")
     db.commit()
     return db
 
@@ -787,6 +1164,8 @@ def skip_band(side, price):
     px = D(price)
     if not px.is_finite():
         return None
+    if D('0.85') <= px < D('0.90'):
+        return '85¢ to 90¢ lost money on both sides'
     if side == 'no' and D('0.80') <= px < D('0.85'):
         return 'Under from 80¢ to 85¢ has been a losing band'
     if side == 'no' and D('0.90') <= px < D('0.99'):
@@ -853,7 +1232,28 @@ def busy(db, ticker):
             return True
     return False
 
-def enter(db, ticker, side, n, price, cfg, budget=None):
+def traded_market(db, ticker):
+    """True when this round's contract already has a paper row, open or closed."""
+    root = market_of(ticker)
+    return db.execute(
+        'SELECT 1 FROM trades WHERE ticker=? OR market=? OR ticker LIKE ? LIMIT 1',
+        (root, root, root+'#%'),
+    ).fetchone() is not None
+
+def trade_id(db, ticker):
+    """Row id for a manual buy. The first ticket keeps the contract id. The next ones get a suffix."""
+    root = market_of(ticker)
+    if not db.execute('SELECT 1 FROM trades WHERE ticker=?', (root,)).fetchone():
+        return root
+    stamp = re.sub(r'[^0-9]', '', utc().isoformat())
+    candidate = f'{root}#{stamp}'
+    extra = 2
+    while db.execute('SELECT 1 FROM trades WHERE ticker=?', (candidate,)).fetchone():
+        candidate = f'{root}#{stamp}{extra}'
+        extra += 1
+    return candidate
+
+def enter(db, ticker, side, n, price, cfg, budget=None, play='', market=None):
     charge = fee(n, price, cfg['estimated_fee_rate'])
     cost = n*price+charge
     with db:
@@ -863,8 +1263,8 @@ def enter(db, ticker, side, n, price, cfg, budget=None):
         cap = balance*D(cfg['allocation']) if budget is None else min(balance, D(budget))
         if cost > cap or n <= 0:
             return False
-        db.execute('INSERT INTO trades (ticker,side,contracts,price,fee,cost,opened,closed,payout,preset) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                   (ticker, side, n, str(price), str(charge), str(cost), utc().isoformat(), None, None, cfg.get('preset_id')))
+        db.execute('INSERT INTO trades (ticker,side,contracts,price,fee,cost,opened,closed,payout,preset,play,market) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (ticker, side, n, str(price), str(charge), str(cost), utc().isoformat(), None, None, cfg.get('preset_id'), play or '', market_of(ticker, market or '')))
         db.execute('UPDATE wallet SET cash=? WHERE id=1', (str(balance-cost),))
     print(f'PAPER BUY {ticker} {side.upper()} x{n} @ ${price}; cost including estimated fee ${cost}', flush=True)
     return True
@@ -939,10 +1339,39 @@ def explain_win(side, contracts, price, cost, payout, market=None):
         edge = f' The buy was {_cents(entry)}, so only {_money_s(1 - entry)} was left under $1, and that still covered the fee.'
     return f'Right side. Bought {bought} at {_cents(entry)} and held to settlement. The round settled {bought} and paid {_money_s(paid)} against a {_money_s(spent)} cost, a {profit} profit.' + finish + edge
 
+def wanted_marks(trades):
+    """Stars that stay until reset. A ticket of $40 or less that pays double is one. Four times the cost is two. A coin up $20 adds one more."""
+    heist = {}
+    nets = {}
+    for trade in trades or []:
+        if not trade.get('closed'):
+            continue
+        meta = asset_of(trade.get('ticker') or '')
+        if not meta:
+            continue
+        symbol = meta['symbol']
+        try:
+            cost = float(trade['cost'])
+            payout = float(trade['payout'])
+        except (TypeError, ValueError):
+            continue
+        nets[symbol] = nets.get(symbol, 0.0)+(payout-cost)
+        if cost <= 0 or cost > 40 or payout < cost*2:
+            continue
+        mark = 2 if payout >= cost*4 else 1
+        if mark > heist.get(symbol, 0):
+            heist[symbol] = mark
+    found = {}
+    for symbol in set(heist)|set(nets):
+        row = {'heist': heist.get(symbol, 0), 'paid': 1 if nets.get(symbol, 0.0) >= 20 else 0}
+        if row['heist'] or row['paid']:
+            found[symbol] = row
+    return found
+
 _REVIEW_CURSOR = {'i': 0}
 
 def refresh_reviews(db, limit=6):
-    pending = db.execute('SELECT ticker,side,contracts,price,cost,payout,review FROM trades WHERE closed IS NOT NULL').fetchall()
+    pending = db.execute('SELECT ticker,side,contracts,price,cost,payout,review,market FROM trades WHERE closed IS NOT NULL').fetchall()
     waiting = [row for row in pending if not row[6] or str(row[6]).startswith('Sold before the round finished')]
     if not waiting:
         return
@@ -952,9 +1381,9 @@ def refresh_reviews(db, limit=6):
         start = _REVIEW_CURSOR['i'] % len(waiting)
         chosen = (waiting+waiting)[start:start+limit]
         _REVIEW_CURSOR['i'] = start+limit
-    for ticker, side, contracts, price, cost, payout, review in chosen:
+    for ticker, side, contracts, price, cost, payout, review, stored in chosen:
         try:
-            market = get(API + '/markets/' + urllib.parse.quote(ticker, safe=''), ttl=15)['market']
+            market = get(API + '/markets/' + urllib.parse.quote(market_of(ticker, stored), safe=''), ttl=15)['market']
         except Exception:
             market = None
         spent, paid = D(cost), D(payout)
@@ -975,13 +1404,13 @@ def close_of(ticker):
         return None
 
 def settle(db):
-    open_rows = db.execute('SELECT ticker,side,contracts FROM trades WHERE closed IS NULL').fetchall()
+    open_rows = db.execute('SELECT ticker,side,contracts,market FROM trades WHERE closed IS NULL').fetchall()
     now = utc()
-    due = [row for row in open_rows if (close := close_of(row[0])) is None or now >= close]
+    due = [row for row in open_rows if (close := close_of(market_of(row[0], row[3]))) is None or now >= close]
     def fetch(row):
-        ticker, side, n = row
+        ticker, side, n, stored = row
         try:
-            return ticker, side, n, get(API+'/markets/'+urllib.parse.quote(ticker, safe=''), ttl=0)['market'], None
+            return ticker, side, n, get(API+'/markets/'+urllib.parse.quote(market_of(ticker, stored), safe=''), ttl=0)['market'], None
         except Exception as exc:
             return ticker, side, n, None, exc
     if not due:
@@ -1016,7 +1445,7 @@ def cycle(db, cfg):
     nxt = next((m for m in listed if m.get('status') != 'active'), None)
     entered = False
     for m in markets:
-        if busy(db, m['ticker']) or db.execute('SELECT 1 FROM trades WHERE ticker=?', (m['ticker'],)).fetchone():
+        if busy(db, m['ticker']) or traded_market(db, m['ticker']):
             continue
         meta = asset_of(m['ticker'])
         spot = prices.get(meta['symbol']) if meta else None
